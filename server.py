@@ -151,40 +151,26 @@ def accept_new_connection(
             print("Accept error:", e)
 
 
-def flush_buffer(conn: Conn) -> bool:
-    remaining = len(conn.wbuf) - conn.wbuf_sent
-    if remaining == 0:
-        conn.state = STATE_READ
-        conn.wbuf_sent = 0
-        conn.wbuf.clear()
-        return False
-
-    try:
-        # memoryview slice sends from the offset without copying the remaining bytes.
-        # The view is released before wbuf.clear() below, otherwise the resize would raise BufferError
-        with memoryview(conn.wbuf) as view:
-            sent = conn.con_socket.send(view[conn.wbuf_sent :])
-        # Update the number of bytes sent
+def flush_buffer(conn: Conn):
+    # Keep sending until wbuf is empty or the kernel send buffer is full
+    while conn.wbuf_sent < len(conn.wbuf):
+        try:
+            # memoryview slice sends from the offset without copying the remaining bytes.
+            # The view is released before wbuf.clear() below, otherwise the resize would raise BufferError
+            with memoryview(conn.wbuf) as view:
+                sent = conn.con_socket.send(view[conn.wbuf_sent :])
+        except BlockingIOError:
+            # Kernel send buffer full: stay in STATE_WRITE and wait for POLLOUT
+            return
         conn.wbuf_sent += sent
-        if conn.wbuf_sent == len(conn.wbuf):
-            conn.state = STATE_READ
-            conn.wbuf_sent = 0
-            conn.wbuf.clear()
-            return False
 
-        # Data still remains to be sent, keep the state as write
-        return True
-    except BlockingIOError:
-        # Socket not ready for writing, will try again later
-        return False
+    # Everything sent (or wbuf was empty): go back to reading
+    conn.state = STATE_READ
+    conn.wbuf_sent = 0
+    conn.wbuf.clear()
 
 
-def send_response(conn: Conn, poller: select.poll, connections: dict[int, Conn]):
-    while flush_buffer(conn):
-        pass
-
-
-def process_read_buffer(conn: Conn, poller: select.poll, connections: dict[int, Conn]):
+def process_read_buffer(conn: Conn):
     if len(conn.rbuf) < 4:
         # Not enough data to read the length header
         return
@@ -230,12 +216,15 @@ def process_read_buffer(conn: Conn, poller: select.poll, connections: dict[int, 
         conn.state = STATE_WRITE
 
 
-def process_and_flush(conn: Conn, poller: select.poll, connections: dict[int, Conn]):
+def process_and_flush(conn: Conn):
+
+    # while is here in order to process more data in rbuf if there is any
+    # write a data in wbuf if there is any
     while True:
-        process_read_buffer(conn, poller, connections)
+        process_read_buffer(conn)
         if conn.state != STATE_WRITE:
             return  # need more data, or connection marked for delete
-        send_response(conn, poller, connections)
+        flush_buffer(conn)
         if conn.state != STATE_READ:
             return  # kernel send buffer full, wait for POLLOUT
         # wbuf fully drained: rbuf may still hold requests held back by MAX_WBUF,
@@ -262,7 +251,7 @@ def connection_io(
 
             # buffer_ready can be False when the client closes the connection midway so we delete the connection and clean buffer
             if buffer_ready:
-                process_and_flush(conn, poller, connections)
+                process_and_flush(conn)
 
         except OSError as e:
             # ConnectionResetError, etc. Drop this client only, keep the server running
@@ -270,10 +259,10 @@ def connection_io(
             conn.state = STATE_DELETE
     elif conn.state == STATE_WRITE:
         try:
-            send_response(conn, poller, connections)
+            flush_buffer(conn)
             if conn.state == STATE_READ:
                 # wbuf drained: handle requests left in rbuf by backpressure
-                process_and_flush(conn, poller, connections)
+                process_and_flush(conn)
         except OSError as e:
             # BrokenPipeError, ConnectionResetError, etc.
             print("Connection error:", e)

@@ -244,7 +244,7 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.peer.close()
 
     def process(self):
-        quiet(srv.process_read_buffer, self.conn, None, None)
+        quiet(srv.process_read_buffer, self.conn)
 
     def test_empty_buffer_does_nothing(self):
         self.process()
@@ -391,7 +391,7 @@ class TestFlushBuffer(unittest.TestCase):
     def test_full_send_returns_to_read(self):
         self.conn.wbuf.extend(OK)
         self.conn.state = STATE_WRITE
-        srv.send_response(self.conn, None, None)
+        srv.flush_buffer(self.conn)
         self.assertEqual(self.conn.state, STATE_READ)
         self.assertEqual(self.conn.wbuf, b"")
         self.assertEqual(self.conn.wbuf_sent, 0)
@@ -399,7 +399,7 @@ class TestFlushBuffer(unittest.TestCase):
 
     def test_empty_wbuf_returns_to_read(self):
         self.conn.state = STATE_WRITE
-        self.assertFalse(srv.flush_buffer(self.conn))
+        srv.flush_buffer(self.conn)
         self.assertEqual(self.conn.state, STATE_READ)
 
     def test_partial_send_resumes_without_duplicating_bytes(self):
@@ -408,7 +408,7 @@ class TestFlushBuffer(unittest.TestCase):
         self.conn.wbuf.extend(data)
         self.conn.state = STATE_WRITE
 
-        srv.send_response(self.conn, None, None)
+        srv.flush_buffer(self.conn)
         self.assertEqual(self.conn.state, STATE_WRITE)
         self.assertGreater(self.conn.wbuf_sent, 0)
         self.assertLess(self.conn.wbuf_sent, len(data))
@@ -423,7 +423,7 @@ class TestFlushBuffer(unittest.TestCase):
             except BlockingIOError:
                 pass
             if self.conn.state == STATE_WRITE:
-                srv.send_response(self.conn, None, None)
+                srv.flush_buffer(self.conn)
 
         self.assertEqual(self.conn.state, STATE_READ)
         self.assertEqual(bytes(received), data)
@@ -434,7 +434,7 @@ class TestFlushBuffer(unittest.TestCase):
         self.conn.wbuf.extend(OK)
         self.conn.state = STATE_WRITE
         with self.assertRaises(OSError):
-            srv.send_response(self.conn, None, None)
+            srv.flush_buffer(self.conn)
 
 
 class TestConnectionIO(unittest.TestCase):
