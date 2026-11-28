@@ -46,52 +46,33 @@ class HTable:
     def _get_index(self, _hash: int) -> int:
         return _hash & self.mask
 
-    def _insert(self, key: bytes, val: bytes) -> None:
-        _hashcode = fnv1a_hash(key)
-        bucket_index = self._get_index(_hashcode)
-        head = self.tab[bucket_index]
+    def _find(
+        self, key: bytes, hcode: int
+    ) -> tuple[Optional[HNode], Optional[HNode]]:
+        prev = None
+        node = self.tab[self._get_index(hcode)]
+        while node:
+            if node.hcode == hcode and node.key == key:
+                return prev, node
+            prev = node
+            node = node.next
+        return None, None
 
-        # iterate through the linked list
-        while head:
-            if head.hcode == _hashcode and head.key == key:
-                head.val = val
-                return
-            head = head.next
-        # create a new node
-        node = HNode(key, val, _hashcode)
+    def _insert_node(self, node: HNode) -> None:
+        # Push a node onto the front of its bucket. No search and no hashing:
+        bucket_index = self._get_index(node.hcode)
         node.next = self.tab[bucket_index]
         self.tab[bucket_index] = node
         self.size += 1
 
-    def _lookup(self, key: bytes) -> Optional[bytes]:
-        _hashcode = fnv1a_hash(key)
-        bucket_index = self._get_index(_hashcode)
-        head = self.tab[bucket_index]
-
-        while head:
-            if head.hcode == _hashcode and head.key == key:
-                return head.val
-            head = head.next
-        return None
-
-    def _delete(self, key: bytes) -> Optional[bytes]:
-        _hashcode = fnv1a_hash(key)
-        bucket_index = self._get_index(_hashcode)
-        head = self.tab[bucket_index]
-        prev = None
-        while head:
-            if head.hcode == _hashcode and head.key == key:
-                if prev is None:
-                    self.tab[bucket_index] = head.next
-                else:
-                    prev.next = head.next
-
-                self.size -= 1
-                return head.val
-
-            prev = head
-            head = head.next
-        return None
+    def _detach(self, prev: Optional[HNode], node: HNode) -> None:
+        # Unlink a node that _find located
+        if prev is None:
+            self.tab[self._get_index(node.hcode)] = node.next
+        else:
+            prev.next = node.next
+        node.next = None
+        self.size -= 1
 
 
 def db_get(key: bytes) -> Optional[bytes]:
