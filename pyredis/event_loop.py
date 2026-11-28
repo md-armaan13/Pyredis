@@ -1,0 +1,31 @@
+import select
+import socket
+
+from pyredis.networking import Conn, accept_new_connection, connection_io
+
+
+def run_event_loop(server_socket: socket.socket):
+
+    poller = select.poll()
+
+    # Now we register the server socket to the poller so that we can poll the connections to the server
+    poller.register(server_socket, select.POLLIN)
+
+    # Connection dictionary to keep track of active connections
+    connections: dict[int, Conn] = {}
+
+    while True:
+        # Polling for events
+        events = poller.poll(1000)  # Timeout in milliseconds
+
+        for fd, event in events:
+            # new connection
+            # we registered server_socket with the poller, so it returns a POLLIN event
+            # on server_socket's fd when a client is waiting to connect. That lets us
+            # identify that any event received on server_socket's fd means a new connection
+            if fd == server_socket.fileno():
+                accept_new_connection(server_socket, poller, connections)
+            elif fd in connections:
+                conn = connections[fd]
+
+                connection_io(conn, event, poller, connections)

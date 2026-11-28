@@ -1,0 +1,286 @@
+"""Unit tests for pyredis/networking.py: buffers and the connection state machine,
+using a socketpair instead of a real server."""
+import os
+import select
+import socket
+import struct
+import time
+import unittest
+from unittest import mock
+
+from pyredis import db, networking
+from pyredis.networking import STATE_READ, STATE_WRITE, STATE_DELETE
+from pyredis.protocol import MAX_MSG_SIZE, RES_OK, RES_ERR
+from tests.helpers import BAD_REQ, NX, OK, make_conn, quiet, read_reply, recv_exact, reply, req, frame
+
+
+class TestProcessReadBuffer(unittest.TestCase):
+    def setUp(self):
+        db.g_map.clear()
+        self.conn, self.peer = make_conn()
+
+    def tearDown(self):
+        self.conn.con_socket.close()
+        self.peer.close()
+
+    def process(self):
+        quiet(networking.process_read_buffer, self.conn)
+
+    def test_empty_buffer_does_nothing(self):
+        self.process()
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.assertEqual(self.conn.wbuf, b"")
+
+    def test_incomplete_header_waits(self):
+        self.conn.rbuf.extend(b"\x07\x00\x00")  # 3 of 4 header bytes
+        self.process()
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.assertEqual(self.conn.rbuf, b"\x07\x00\x00")  # kept, not dropped
+        self.assertEqual(self.conn.wbuf, b"")
+
+    def test_incomplete_body_waits(self):
+        data = req(b"set", b"k", b"v")
+        self.conn.rbuf.extend(data[:10])  # header + part of the body
+        self.process()
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.assertEqual(len(self.conn.rbuf), 10)
+        self.assertEqual(self.conn.wbuf, b"")
+
+    def test_one_complete_request(self):
+        self.conn.rbuf.extend(req(b"set", b"k", b"v"))
+        self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(self.conn.rbuf, b"")
+        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(db.g_map, {b"k": b"v"})
+
+    def test_split_3_then_rest(self):
+        data = req(b"set", b"k", b"v")
+        self.conn.rbuf.extend(data[:3])
+        self.process()
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.conn.rbuf.extend(data[3:])
+        self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(self.conn.wbuf, OK)
+
+    def test_pipelined_requests_reply_in_order(self):
+        self.conn.rbuf.extend(
+            req(b"set", b"k", b"v") + req(b"get", b"k") + req(b"get", b"nope")
+        )
+        self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(self.conn.rbuf, b"")
+        self.assertEqual(self.conn.wbuf, OK + reply(RES_OK, b"v") + NX)
+
+    def test_complete_request_then_partial(self):
+        partial = req(b"get", b"k")[:6]
+        self.conn.rbuf.extend(req(b"set", b"k", b"v") + partial)
+        self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)  # reply to first is ready
+        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(self.conn.rbuf, partial)  # second kept for later
+
+    def test_zero_length_frame_is_bad_request(self):
+        self.conn.rbuf.extend(frame(b""))
+        self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(self.conn.wbuf, BAD_REQ)
+
+    def test_malformed_payload_keeps_connection(self):
+        self.conn.rbuf.extend(frame(b"Hello, server!") + req(b"get", b"k"))
+        self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(self.conn.wbuf, BAD_REQ + NX)
+
+    def test_max_size_request_is_accepted(self):
+        # nstr + (len + "set") + (len + "k") + (len + value) == MAX_MSG_SIZE
+        value = b"x" * (MAX_MSG_SIZE - 4 - 7 - 5 - 4)
+        data = req(b"set", b"k", value)
+        self.assertEqual(len(data), 4 + MAX_MSG_SIZE)
+        self.conn.rbuf.extend(data)
+        self.process()
+        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(db.g_map[b"k"], value)
+
+    def test_oversized_message_marks_delete(self):
+        self.conn.rbuf.extend(struct.pack("<I", MAX_MSG_SIZE + 1))
+        self.process()
+        self.assertEqual(self.conn.state, STATE_DELETE)
+        self.assertEqual(self.conn.wbuf, b"")
+
+    def test_command_exception_becomes_error_reply(self):
+        with mock.patch.object(
+            networking, "process_command", side_effect=RuntimeError("boom")
+        ):
+            self.conn.rbuf.extend(req(b"get", b"k"))
+            self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(self.conn.rbuf, b"")
+        self.assertEqual(self.conn.wbuf, reply(RES_ERR, b"internal error"))
+
+
+class TestFillBuffer(unittest.TestCase):
+    def setUp(self):
+        self.conn, self.peer = make_conn()
+
+    def tearDown(self):
+        self.conn.con_socket.close()
+        self.peer.close()
+
+    def test_no_data_returns_true_without_blocking(self):
+        self.assertTrue(networking.fill_buffer(self.conn))
+        self.assertEqual(self.conn.rbuf, b"")
+        self.assertEqual(self.conn.state, STATE_READ)
+
+    def test_reads_everything_available(self):
+        # more than one recv(4096), but small enough to fit the socketpair buffer (~8 KB on macOS)
+        data = os.urandom(6000)
+        self.peer.sendall(data)
+        self.assertTrue(networking.fill_buffer(self.conn))
+        self.assertEqual(bytes(self.conn.rbuf), data)
+
+    def test_appends_to_existing_buffer(self):
+        data = req(b"set", b"k", b"v")
+        self.conn.rbuf.extend(data[:3])
+        self.peer.sendall(data[3:])
+        networking.fill_buffer(self.conn)
+        self.assertEqual(bytes(self.conn.rbuf), data)
+
+    def test_eof_marks_delete(self):
+        self.peer.close()
+        self.assertFalse(networking.fill_buffer(self.conn))
+        self.assertEqual(self.conn.state, STATE_DELETE)
+
+    def test_data_then_eof_keeps_data(self):
+        self.peer.sendall(b"abc")
+        self.peer.close()
+        self.assertFalse(networking.fill_buffer(self.conn))
+        self.assertEqual(self.conn.rbuf, b"abc")
+        self.assertEqual(self.conn.state, STATE_DELETE)
+
+
+class TestFlushBuffer(unittest.TestCase):
+    def setUp(self):
+        self.conn, self.peer = make_conn()
+
+    def tearDown(self):
+        self.conn.con_socket.close()
+        self.peer.close()
+
+    def test_full_send_returns_to_read(self):
+        self.conn.wbuf.extend(OK)
+        self.conn.state = STATE_WRITE
+        networking.flush_buffer(self.conn)
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.assertEqual(self.conn.wbuf, b"")
+        self.assertEqual(self.conn.wbuf_sent, 0)
+        self.assertEqual(recv_exact(self.peer, len(OK)), OK)
+
+    def test_empty_wbuf_returns_to_read(self):
+        self.conn.state = STATE_WRITE
+        networking.flush_buffer(self.conn)
+        self.assertEqual(self.conn.state, STATE_READ)
+
+    def test_partial_send_resumes_without_duplicating_bytes(self):
+        # Bigger than the kernel send buffer, so send() must stop partway
+        data = os.urandom(8 * 1024 * 1024)
+        self.conn.wbuf.extend(data)
+        self.conn.state = STATE_WRITE
+
+        networking.flush_buffer(self.conn)
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertGreater(self.conn.wbuf_sent, 0)
+        self.assertLess(self.conn.wbuf_sent, len(data))
+
+        # Drain the peer and keep flushing, like repeated POLLOUT events would
+        received = bytearray()
+        self.peer.setblocking(False)
+        deadline = time.time() + 10
+        while len(received) < len(data) and time.time() < deadline:
+            try:
+                received.extend(self.peer.recv(1 << 20))
+            except BlockingIOError:
+                pass
+            if self.conn.state == STATE_WRITE:
+                networking.flush_buffer(self.conn)
+
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.assertEqual(bytes(received), data)
+
+    def test_send_to_closed_peer_raises_oserror(self):
+        # connection_io relies on this being an OSError so it can drop the client
+        self.peer.close()
+        self.conn.wbuf.extend(OK)
+        self.conn.state = STATE_WRITE
+        with self.assertRaises(OSError):
+            networking.flush_buffer(self.conn)
+
+
+class TestConnectionIO(unittest.TestCase):
+    def setUp(self):
+        db.g_map.clear()
+        self.conn, self.peer = make_conn()
+        self.poller = select.poll()
+        self.poller.register(self.conn.fd, select.POLLIN)
+        self.connections = {self.conn.fd: self.conn}
+
+    def tearDown(self):
+        self.conn.con_socket.close()
+        self.peer.close()
+
+    def io(self, event):
+        quiet(networking.connection_io, self.conn, event, self.poller, self.connections)
+
+    def test_request_reply_cycle(self):
+        self.peer.sendall(req(b"set", b"k", b"v"))
+        self.io(select.POLLIN)
+        # Small reply: process_and_flush sends it right away
+        self.assertEqual(self.conn.state, STATE_READ)
+        self.assertEqual(recv_exact(self.peer, len(OK)), OK)
+        self.assertIn(self.conn.fd, self.connections)
+
+    def test_get_reply_carries_value(self):
+        self.peer.sendall(req(b"set", b"k", b"hello") + req(b"get", b"k"))
+        self.io(select.POLLIN)
+        self.assertEqual(read_reply(self.peer), (RES_OK, b""))
+        self.assertEqual(read_reply(self.peer), (RES_OK, b"hello"))
+
+    def test_pollerr_removes_connection(self):
+        fd = self.conn.fd
+        self.io(select.POLLERR)
+        self.assertNotIn(fd, self.connections)
+        self.assertEqual(self.conn.con_socket.fileno(), -1)  # closed
+
+    def test_eof_removes_connection(self):
+        fd = self.conn.fd
+        self.peer.close()
+        self.io(select.POLLIN)
+        self.assertNotIn(fd, self.connections)
+
+    def test_data_then_eof_drops_request_and_removes_connection(self):
+        fd = self.conn.fd
+        self.peer.sendall(req(b"set", b"k", b"v"))
+        self.peer.shutdown(socket.SHUT_WR)
+        self.io(select.POLLIN)
+        self.assertNotIn(fd, self.connections)
+        self.assertNotIn(b"k", db.g_map)  # request was not executed
+        self.assertEqual(self.peer.recv(100), b"")  # no reply sent, just closed
+
+    def test_oversized_message_removes_connection(self):
+        fd = self.conn.fd
+        self.peer.sendall(struct.pack("<I", MAX_MSG_SIZE + 1))
+        self.io(select.POLLIN)
+        self.assertNotIn(fd, self.connections)
+
+    def test_write_to_closed_peer_removes_connection(self):
+        fd = self.conn.fd
+        self.conn.wbuf.extend(OK)
+        self.conn.state = STATE_WRITE
+        self.peer.close()
+        self.io(select.POLLOUT)
+        self.assertNotIn(fd, self.connections)
+
+
+if __name__ == "__main__":
+    unittest.main()

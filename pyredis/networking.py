@@ -1,23 +1,15 @@
-import struct
-import socket
 import select
-from typing import Optional, List
+import socket
+import struct
 
-MAX_MSG_SIZE = 4096
+from pyredis.commands import process_command
+from pyredis.protocol import MAX_MSG_SIZE, RES_ERR, encode_response
+
 MAX_WBUF = 64 * 1024  # 64 KiB
-MAX_ARGS = 1024
 
 STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
-
-# Status Code
-RES_OK = 0
-RES_ERR = 1
-RES_NX = 2
-
-
-g_map: dict[bytes, bytes] = {}
 
 
 class Conn:
@@ -28,83 +20,6 @@ class Conn:
         self.rbuf = bytearray()
         self.wbuf = bytearray()
         self.wbuf_sent = 0
-
-
-def _get(cmd: List[bytes]) -> tuple[int, bytes]:
-    key = cmd[1]
-    if key not in g_map:
-        return RES_NX, b""
-
-    return RES_OK, g_map[key]
-
-
-def _set(cmd: List[bytes]) -> tuple[int, bytes]:
-    key, value = cmd[1], cmd[2]
-    g_map[key] = value
-    return RES_OK, b""
-
-
-def _del(cmd: List[bytes]) -> tuple[int, bytes]:
-    key = cmd[1]
-    if key in g_map:
-        del g_map[key]
-    return RES_OK, b""
-
-
-def parse_req(data: bytes) -> Optional[List[bytes]]:
-
-    if len(data) < 4:
-        print("Not enough data to parse")
-        return None
-
-    # Read no of args
-    (n_args,) = struct.unpack("<I", data[:4])
-
-    if n_args > MAX_ARGS:
-        print("Error: Max no of args supplied")
-        return None
-
-    cmd = []
-    pos = 4
-
-    for _ in range(n_args):
-        if pos + 4 > len(data):
-            print("Error: Incomplete data")
-            return None
-        (sz,) = struct.unpack("<I", data[pos : pos + 4])
-        pos += 4
-
-        if pos + sz > len(data):
-            print("Error: Incomplete data")
-            return None
-
-        cmd.append(data[pos : pos + sz])
-        pos += sz
-
-    if pos != len(data):
-        print("Error: parsing the request")
-        return None
-
-    return cmd
-
-
-def process_command(req_payload: bytes) -> tuple[int, bytes]:
-
-    cmd = parse_req(req_payload)
-
-    if cmd is None or len(cmd) == 0:
-        return RES_ERR, b"bad req"
-
-    cmd_name = cmd[0].lower()
-
-    if len(cmd) == 2 and cmd_name == b"get":
-        return _get(cmd)
-    elif len(cmd) == 3 and cmd_name == b"set":
-        return _set(cmd)
-    elif len(cmd) == 2 and cmd_name == b"del":
-        return _del(cmd)
-    else:
-        return RES_ERR, b"Unknown cmd"
 
 
 def fill_buffer(conn: Conn) -> bool:
@@ -204,12 +119,7 @@ def process_read_buffer(conn: Conn):
 
         del conn.rbuf[: 4 + length]  # Remove processed data from rbuf
 
-        # Construct the reply message
-        inner_len = 4 + len(res_data)
-        response_msg = (
-            struct.pack("<I", inner_len) + struct.pack("<I", rescode) + res_data
-        )
-        conn.wbuf.extend(response_msg)
+        conn.wbuf.extend(encode_response(rescode, res_data))
 
     # All replies for this batch are buffered, switch to write if there is anything to send
     if conn.wbuf:
@@ -276,52 +186,3 @@ def connection_io(
         poller.unregister(conn.fd)
         conn.con_socket.close()
         del connections[conn.fd]
-
-
-def run_server(host: str = "127.0.0.1", port: int = 5050):
-
-    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-
-    server_socket.bind((host, port))
-    server_socket.listen(1)
-
-    server_socket.setblocking(False)
-
-    poller = select.poll()
-
-    # Now we register the server socket to the poller so that we can poll the connections to the server
-    poller.register(server_socket, select.POLLIN)
-
-    # Connection dictionary to keep track of active connections
-    connections: dict[int, Conn] = {}
-
-    while True:
-        # Polling for events
-        events = poller.poll(1000)  # Timeout in milliseconds
-
-        for fd, event in events:
-            # new connection
-            # we registered server_socket with the poller, so it returns a POLLIN event
-            # on server_socket's fd when a client is waiting to connect. That lets us
-            # identify that any event received on server_socket's fd means a new connection
-            if fd == server_socket.fileno():
-                accept_new_connection(server_socket, poller, connections)
-            elif fd in connections:
-                conn = connections[fd]
-
-                connection_io(conn, event, poller, connections)
-
-
-def __main__():
-    try:
-        print("Starting server on 127.0.0.1:5050")
-        run_server()
-    except KeyboardInterrupt:
-        print("Server shutting down...")
-    except Exception as e:
-        print("Error:", e)
-
-
-if __name__ == "__main__":
-    __main__()
