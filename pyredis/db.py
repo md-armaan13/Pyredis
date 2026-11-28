@@ -1,8 +1,5 @@
 from typing import Optional
 
-# The keyspace. Commands only go through the functions below, so swapping
-# this dict for our own hashtable later only changes this file
-
 K_RESIZING_WORK = 128  # move at most 128 nodes per command
 K_MAX_LOAD_FACTOR = 8  # grow when there are 8 nodes per bucket on average
 
@@ -129,16 +126,13 @@ class HMap:
                 self.resizing_pos += 1
                 continue
 
-            node = bucket_head
-            self.ht2._detach(None, node)
-            self.ht1._insert_node(node)
+            self.ht2._detach(None, bucket_head)
+            self.ht1._insert_node(bucket_head)
             node_processed += 1
 
         if self.ht2.size == 0:
             self.ht2 = None
             self.resizing_pos = 0
-
-        return
 
     def _start_resizing(self) -> None:
         """Begin a resize: ht1 becomes ht2, and ht1 is a new table twice as big.
@@ -178,6 +172,7 @@ class HMap:
 
     def insert(self, key: bytes, val: bytes) -> None:
         """Set key to val: update the node if the key exists, else add a new one.
+
         New nodes always go into ht1. Starts a resize once ht1 averages
         K_MAX_LOAD_FACTOR nodes per bucket, unless one is already running.
         """
@@ -194,15 +189,15 @@ class HMap:
 
         self._help_resizing()
 
-    def delete(self, key: bytes) -> Optional[bytes]:
-        """Delete a key and return True if the key existed."""
+    def delete(self, key: bytes) -> bool:
+        """Delete a key and return True if the key existed, or False if the key was missing."""
         self._help_resizing()
         hcode = self.fnv1a_hash(key)
         table, prev, node = self._find(key, hcode)
         if node is None:
-            return None
+            return False
         table._detach(prev, node)
-        return node.val
+        return True
 
     def size(self) -> int:
         """Return the number of keys in the database."""
@@ -215,6 +210,8 @@ class HMap:
         self.resizing_pos = 0
 
 
+# The keyspace. Commands only go through the functions below, so swapping
+# the storage only changes this file
 g_map = HMap()
 
 
@@ -223,8 +220,9 @@ def db_get(key: bytes) -> Optional[bytes]:
 
 
 def db_set(key: bytes, value: bytes) -> None:
-    return g_map.insert(key, value)
+    g_map.insert(key, value)
 
 
-def db_del(key: bytes) -> Optional[bytes]:
+def db_del(key: bytes) -> bool:
+    # True if the key existed
     return g_map.delete(key)
