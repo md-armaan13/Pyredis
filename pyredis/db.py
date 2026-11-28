@@ -2,24 +2,9 @@ from typing import Optional
 
 # The keyspace. Commands only go through the functions below, so swapping
 # this dict for our own hashtable later only changes this file
-g_map: dict[bytes, bytes] = {}
 
 K_RESIZING_WORK = 128  # move at most 128 nodes per command
 K_MAX_LOAD_FACTOR = 8  # grow when there are 8 nodes per bucket on average
-
-
-def fnv1a_hash(data: bytes) -> int:
-    """Hash a key into a 64-bit number with FNV-1a.
-
-    For each byte: XOR it into the low bits, then multiply by the FNV prime
-    to spread it through all 64 bits. The & keeps the result at 64 bits,
-    because Python ints never overflow the way C ints do.
-    """
-    hcode = 0xCBF29CE484222325
-    for byte in data:
-        hcode ^= byte
-        hcode = (hcode * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return hcode
 
 
 class HNode:
@@ -114,6 +99,20 @@ class HMap:
         self.ht2: Optional[HTable] = None  # older; None means "not resizing"
         self.resizing_pos = 0  # which bucket of ht2 to move next
 
+    @staticmethod
+    def fnv1a_hash(data: bytes) -> int:
+        """Hash a key into a 64-bit number with FNV-1a.
+
+        For each byte: XOR it into the low bits, then multiply by the FNV prime
+        to spread it through all 64 bits. The & keeps the result at 64 bits,
+        because Python ints never overflow the way C ints do.
+        """
+        hcode = 0xCBF29CE484222325
+        for byte in data:
+            hcode ^= byte
+            hcode = (hcode * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        return hcode
+
     def _help_resizing(self) -> None:
         """Move up to K_RESIZING_WORK nodes from ht2 (older) into ht1 (newer).
 
@@ -168,18 +167,64 @@ class HMap:
                 return (self.ht2, prev, node)
         return (None, None, None)
 
+    def lookup(self, key: bytes) -> Optional[bytes]:
+        """Find a key and return its value, or None if the key is missing."""
+        self._help_resizing()
+        hcode = self.fnv1a_hash(key)
+        _, _, node = self._find(key, hcode)
+        if node is None:
+            return None
+        return node.val
+
+    def insert(self, key: bytes, val: bytes) -> None:
+        """Set key to val: update the node if the key exists, else add a new one.
+        New nodes always go into ht1. Starts a resize once ht1 averages
+        K_MAX_LOAD_FACTOR nodes per bucket, unless one is already running.
+        """
+        hcode = self.fnv1a_hash(key)
+        _, _, node = self._find(key, hcode)
+        if node is not None:
+            node.val = val
+        else:
+            node = HNode(key, val, hcode)
+            self.ht1._insert_node(node)
+            _is_full = self.ht1.size >= len(self.ht1.tab) * K_MAX_LOAD_FACTOR
+            if self.ht2 is None and _is_full:
+                self._start_resizing()
+
+        self._help_resizing()
+
+    def delete(self, key: bytes) -> Optional[bytes]:
+        """Delete a key and return True if the key existed."""
+        self._help_resizing()
+        hcode = self.fnv1a_hash(key)
+        table, prev, node = self._find(key, hcode)
+        if node is None:
+            return None
+        table._detach(prev, node)
+        return node.val
+
+    def size(self) -> int:
+        """Return the number of keys in the database."""
+        return self.ht1.size + (self.ht2.size if self.ht2 is not None else 0)
+
+    def clear(self) -> None:
+        """Remove all keys from the database."""
+        self.ht1 = HTable()
+        self.ht2 = None
+        self.resizing_pos = 0
+
+
+g_map = HMap()
+
 
 def db_get(key: bytes) -> Optional[bytes]:
-    return g_map.get(key)
+    return g_map.lookup(key)
 
 
 def db_set(key: bytes, value: bytes) -> None:
-    g_map[key] = value
+    return g_map.insert(key, value)
 
 
-def db_del(key: bytes) -> bool:
-    # True if the key existed
-    if key in g_map:
-        del g_map[key]
-        return True
-    return False
+def db_del(key: bytes) -> Optional[bytes]:
+    return g_map.delete(key)

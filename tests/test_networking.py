@@ -52,7 +52,8 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.assertEqual(self.conn.state, STATE_WRITE)
         self.assertEqual(self.conn.rbuf, b"")
         self.assertEqual(self.conn.wbuf, OK)
-        self.assertEqual(db.g_map, {b"k": b"v"})
+        self.assertEqual(db.db_get(b"k"), b"v")
+        self.assertEqual(db.g_map.size(), 1)
 
     def test_split_3_then_rest(self):
         data = req(b"set", b"k", b"v")
@@ -101,7 +102,7 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.conn.rbuf.extend(data)
         self.process()
         self.assertEqual(self.conn.wbuf, OK)
-        self.assertEqual(db.g_map[b"k"], value)
+        self.assertEqual(db.db_get(b"k"), value)
 
     def test_oversized_message_marks_delete(self):
         self.conn.rbuf.extend(struct.pack("<I", MAX_MSG_SIZE + 1))
@@ -264,7 +265,7 @@ class TestConnectionIO(unittest.TestCase):
         self.peer.shutdown(socket.SHUT_WR)
         self.io(select.POLLIN)
         self.assertNotIn(fd, self.connections)
-        self.assertNotIn(b"k", db.g_map)  # request was not executed
+        self.assertIsNone(db.db_get(b"k"))  # request was not executed
         self.assertEqual(self.peer.recv(100), b"")  # no reply sent, just closed
 
     def test_oversized_message_removes_connection(self):
