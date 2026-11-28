@@ -11,6 +11,7 @@ Wire format (inside the outer 4-byte length frame):
   request:  nstr | len | str1 | len | str2 | ...
   response: res (uint32) | data...
 """
+
 import os
 import select
 import socket
@@ -22,22 +23,31 @@ import unittest
 from unittest import mock
 
 import server as srv
-from server import (Conn, STATE_READ, STATE_WRITE, STATE_DELETE, MAX_MSG_SIZE, MAX_ARGS,
-                    RES_OK, RES_ERR, RES_NX)
+from server import (
+    Conn,
+    STATE_READ,
+    STATE_WRITE,
+    STATE_DELETE,
+    MAX_MSG_SIZE,
+    MAX_ARGS,
+    RES_OK,
+    RES_ERR,
+    RES_NX,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def frame(payload: bytes) -> bytes:
     # 4-byte little-endian length header + payload
-    return struct.pack('<I', len(payload)) + payload
+    return struct.pack("<I", len(payload)) + payload
 
 
 def req_payload(*args: bytes) -> bytes:
     # Inner request payload: nstr, then len + bytes for each argument
-    out = struct.pack('<I', len(args))
+    out = struct.pack("<I", len(args))
     for a in args:
-        out += struct.pack('<I', len(a)) + a
+        out += struct.pack("<I", len(a)) + a
     return out
 
 
@@ -48,7 +58,7 @@ def req(*args: bytes) -> bytes:
 
 def reply(code: int, data: bytes = b"") -> bytes:
     # Full response as sent on the wire
-    return frame(struct.pack('<I', code) + data)
+    return frame(struct.pack("<I", code) + data)
 
 
 OK = reply(RES_OK)
@@ -69,9 +79,9 @@ def recv_exact(sock: socket.socket, n: int, timeout: float = 3.0) -> bytes:
 
 
 def read_reply(sock: socket.socket) -> tuple[int, bytes]:
-    (length,) = struct.unpack('<I', recv_exact(sock, 4))
+    (length,) = struct.unpack("<I", recv_exact(sock, 4))
     body = recv_exact(sock, length)
-    (code,) = struct.unpack('<I', body[:4])
+    (code,) = struct.unpack("<I", body[:4])
     return code, body[4:]
 
 
@@ -84,7 +94,7 @@ def make_conn():
 
 def quiet(fn, *args):
     # The server prints on malformed input; keep test output readable
-    with open(os.devnull, 'w') as devnull:
+    with open(os.devnull, "w") as devnull:
         old = sys.stdout
         sys.stdout = devnull
         try:
@@ -97,12 +107,15 @@ def quiet(fn, *args):
 # Unit tests: request parsing
 # ---------------------------------------------------------------------------
 
+
 class TestParseReq(unittest.TestCase):
     def parse(self, data):
         return quiet(srv.parse_req, data)
 
     def test_set_command(self):
-        self.assertEqual(self.parse(req_payload(b"set", b"k", b"v")), [b"set", b"k", b"v"])
+        self.assertEqual(
+            self.parse(req_payload(b"set", b"k", b"v")), [b"set", b"k", b"v"]
+        )
 
     def test_zero_args(self):
         self.assertEqual(self.parse(req_payload()), [])
@@ -112,7 +125,9 @@ class TestParseReq(unittest.TestCase):
 
     def test_binary_argument(self):
         blob = bytes(range(256))
-        self.assertEqual(self.parse(req_payload(b"set", b"k", blob)), [b"set", b"k", blob])
+        self.assertEqual(
+            self.parse(req_payload(b"set", b"k", blob)), [b"set", b"k", blob]
+        )
 
     def test_payload_shorter_than_nstr(self):
         self.assertIsNone(self.parse(b""))
@@ -128,15 +143,15 @@ class TestParseReq(unittest.TestCase):
 
     def test_nstr_larger_than_args_present(self):
         # Claims 3 args but only carries 1
-        data = struct.pack('<I', 3) + struct.pack('<I', 3) + b"get"
+        data = struct.pack("<I", 3) + struct.pack("<I", 3) + b"get"
         self.assertIsNone(self.parse(data))
 
     def test_truncated_length_field(self):
-        data = struct.pack('<I', 1) + b"\x03\x00"
+        data = struct.pack("<I", 1) + b"\x03\x00"
         self.assertIsNone(self.parse(data))
 
     def test_length_points_past_end(self):
-        data = struct.pack('<I', 1) + struct.pack('<I', 10) + b"get"
+        data = struct.pack("<I", 1) + struct.pack("<I", 10) + b"get"
         self.assertIsNone(self.parse(data))
 
     def test_trailing_bytes_rejected(self):
@@ -149,6 +164,7 @@ class TestParseReq(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Unit tests: command execution against g_map
 # ---------------------------------------------------------------------------
+
 
 class TestProcessCommand(unittest.TestCase):
     def setUp(self):
@@ -193,8 +209,14 @@ class TestProcessCommand(unittest.TestCase):
         self.assertEqual(self.run_cmd(b"foo"), (RES_ERR, b"Unknown cmd"))
 
     def test_wrong_arg_count(self):
-        for args in [(b"get",), (b"get", b"a", b"b"), (b"set", b"k"),
-                     (b"set", b"k", b"v", b"x"), (b"del",), (b"del", b"a", b"b")]:
+        for args in [
+            (b"get",),
+            (b"get", b"a", b"b"),
+            (b"set", b"k"),
+            (b"set", b"k", b"v", b"x"),
+            (b"del",),
+            (b"del", b"a", b"b"),
+        ]:
             with self.subTest(args=args):
                 self.assertEqual(self.run_cmd(*args), (RES_ERR, b"Unknown cmd"))
 
@@ -202,12 +224,15 @@ class TestProcessCommand(unittest.TestCase):
         self.assertEqual(self.run_cmd(), (RES_ERR, b"bad req"))
 
     def test_malformed_payload_is_bad_request(self):
-        self.assertEqual(quiet(srv.process_command, b"Hello, server!"), (RES_ERR, b"bad req"))
+        self.assertEqual(
+            quiet(srv.process_command, b"Hello, server!"), (RES_ERR, b"bad req")
+        )
 
 
 # ---------------------------------------------------------------------------
 # Unit tests: event-loop helpers
 # ---------------------------------------------------------------------------
+
 
 class TestProcessReadBuffer(unittest.TestCase):
     def setUp(self):
@@ -260,7 +285,9 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.assertEqual(self.conn.wbuf, OK)
 
     def test_pipelined_requests_reply_in_order(self):
-        self.conn.rbuf.extend(req(b"set", b"k", b"v") + req(b"get", b"k") + req(b"get", b"nope"))
+        self.conn.rbuf.extend(
+            req(b"set", b"k", b"v") + req(b"get", b"k") + req(b"get", b"nope")
+        )
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
         self.assertEqual(self.conn.rbuf, b"")
@@ -297,13 +324,15 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.assertEqual(srv.g_map[b"k"], value)
 
     def test_oversized_message_marks_delete(self):
-        self.conn.rbuf.extend(struct.pack('<I', MAX_MSG_SIZE + 1))
+        self.conn.rbuf.extend(struct.pack("<I", MAX_MSG_SIZE + 1))
         self.process()
         self.assertEqual(self.conn.state, STATE_DELETE)
         self.assertEqual(self.conn.wbuf, b"")
 
     def test_command_exception_becomes_error_reply(self):
-        with mock.patch.object(srv, "process_command", side_effect=RuntimeError("boom")):
+        with mock.patch.object(
+            srv, "process_command", side_effect=RuntimeError("boom")
+        ):
             self.conn.rbuf.extend(req(b"get", b"k"))
             self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
@@ -449,9 +478,18 @@ class TestConnectionIO(unittest.TestCase):
         self.io(select.POLLIN)
         self.assertNotIn(fd, self.connections)
 
+    def test_data_then_eof_drops_request_and_removes_connection(self):
+        fd = self.conn.fd
+        self.peer.sendall(req(b"set", b"k", b"v"))
+        self.peer.shutdown(socket.SHUT_WR)
+        self.io(select.POLLIN)
+        self.assertNotIn(fd, self.connections)
+        self.assertNotIn(b"k", srv.g_map)  # request was not executed
+        self.assertEqual(self.peer.recv(100), b"")  # no reply sent, just closed
+
     def test_oversized_message_removes_connection(self):
         fd = self.conn.fd
-        self.peer.sendall(struct.pack('<I', MAX_MSG_SIZE + 1))
+        self.peer.sendall(struct.pack("<I", MAX_MSG_SIZE + 1))
         self.io(select.POLLIN)
         self.assertNotIn(fd, self.connections)
 
@@ -468,9 +506,10 @@ class TestConnectionIO(unittest.TestCase):
 # Integration tests: real server process over TCP
 # ---------------------------------------------------------------------------
 
+
 def free_port() -> int:
     s = socket.socket()
-    s.bind(('127.0.0.1', 0))
+    s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
     return port
@@ -483,13 +522,19 @@ class TestServerIntegration(unittest.TestCase):
     def setUpClass(cls):
         cls.port = free_port()
         cls.proc = subprocess.Popen(
-            [sys.executable, '-c', f'import server as s; s.run_server(port={cls.port})'],
-            cwd=HERE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            [
+                sys.executable,
+                "-c",
+                f"import server as s; s.run_server(port={cls.port})",
+            ],
+            cwd=HERE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
         deadline = time.time() + 5
         while time.time() < deadline:
             try:
-                socket.create_connection(('127.0.0.1', cls.port), timeout=0.2).close()
+                socket.create_connection(("127.0.0.1", cls.port), timeout=0.2).close()
                 return
             except OSError:
                 time.sleep(0.05)
@@ -514,7 +559,7 @@ class TestServerIntegration(unittest.TestCase):
             self.fail("server process died: " + self.proc.stderr.read().decode())
 
     def client(self) -> socket.socket:
-        s = socket.create_connection(('127.0.0.1', self.port), timeout=3)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.socks.append(s)
         return s
@@ -601,14 +646,15 @@ class TestServerIntegration(unittest.TestCase):
 
     def test_oversized_message_closes_connection(self):
         s = self.client()
-        s.sendall(struct.pack('<I', MAX_MSG_SIZE + 1))
+        s.sendall(struct.pack("<I", MAX_MSG_SIZE + 1))
         self.assert_closed_by_server(s)
 
-    def test_half_closed_client_still_gets_reply(self):
+    def test_half_closed_client_is_closed_without_reply(self):
         s = self.client()
         s.sendall(req(b"get", b"half-nope"))
         s.shutdown(socket.SHUT_WR)
-        self.assertEqual(read_reply(s), (RES_NX, b""))
+        # EOF means the client is gone: server closes without processing leftover requests
+        self.assert_closed_by_server(s)
 
     def test_slow_client_does_not_block_others(self):
         slow = self.client()
@@ -638,7 +684,7 @@ class TestServerIntegration(unittest.TestCase):
     def test_client_reset_does_not_kill_server(self):
         for _ in range(10):
             s = self.client()
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             s.sendall(req(b"get", b"bye"))
             s.close()  # linger 0 -> RST instead of FIN
         self.assertEqual(self.call(self.client(), b"get", b"bye"), (RES_NX, b""))
@@ -650,5 +696,5 @@ class TestServerIntegration(unittest.TestCase):
         self.assertEqual(self.call(self.client(), b"get", b"x"), (RES_NX, b""))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
