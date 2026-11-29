@@ -204,6 +204,18 @@ class TestServerIntegration(unittest.TestCase):
         s.close()
         self.assertEqual(self.call(self.client(), b"get", b"x"), NIL)
 
+    def test_keys(self):
+        # Other tests share this server, so check only for this test's keys
+        s = self.client()
+        self.call(s, b"set", b"keys-a", b"v")
+        self.call(s, b"set", b"keys-b", b"v")
+        self.call(s, b"del", b"keys-a")
+        kind, items = self.call(s, b"keys")
+        self.assertEqual(kind, "arr")
+        found = {item[1] for item in items}
+        self.assertIn(b"keys-b", found)
+        self.assertNotIn(b"keys-a", found)
+
 
 if __name__ == "__main__":
     unittest.main()

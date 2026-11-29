@@ -1,7 +1,8 @@
-from pyredis.db import db_del, db_get, db_set
+from pyredis.db import db_del, db_get, db_keys, db_set
 from pyredis.protocol import (
     ERR_ARG,
     ERR_UNKNOWN,
+    _encode_arr,
     _encode_err,
     _encode_int,
     _encode_nill,
@@ -28,8 +29,14 @@ def _del(cmd: list[bytes], data: bytearray) -> None:
     _encode_int(data, db_del(cmd[1]))
 
 
-def process_command(req_payload: bytes, data: bytearray) -> None:
+def _keys(data: bytearray) -> None:
+    keys = db_keys()
+    _encode_arr(data, len(keys))
+    for key in keys:
+        _encode_str(data, key)
 
+
+def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
 
     if cmd is None or len(cmd) == 0:
@@ -39,10 +46,12 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd_name = cmd[0].lower()
 
     if len(cmd) == 2 and cmd_name == b"get":
-        return _get(cmd, data)
+        _get(cmd, data)
     elif len(cmd) == 3 and cmd_name == b"set":
-        return _set(cmd, data)
+        _set(cmd, data)
     elif len(cmd) == 2 and cmd_name == b"del":
-        return _del(cmd, data)
+        _del(cmd, data)
+    elif len(cmd) == 1 and cmd_name == b"keys":
+        _keys(data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")

@@ -178,6 +178,27 @@ class TestProcessReadBuffer(unittest.TestCase):
             split_replies(self.conn.wbuf), [("str", b"x" * (MAX_MSG_SIZE - 5))]
         )
 
+    def keys_reply_for(self, n: int) -> tuple:
+        # n keys of 8 bytes: each costs 13 bytes in the reply, plus a 5-byte header
+        for i in range(n):
+            db.db_set(b"key%05d" % i, b"v")
+        self.conn.rbuf.extend(req(b"keys"))
+        self.process()
+        [reply] = split_replies(self.conn.wbuf)
+        return reply
+
+    def test_keys_reply_that_fits_is_sent(self):
+        # 5 + 13 * 314 = 4087 bytes
+        reply = self.keys_reply_for(314)
+        self.assertEqual(reply[0], "arr")
+        self.assertEqual(len(reply[1]), 314)
+
+    def test_keys_reply_too_big_becomes_2big_error(self):
+        # 5 + 13 * 315 = 4100 bytes > MAX_MSG_SIZE
+        self.assertEqual(
+            self.keys_reply_for(315), ("err", ERR_2BIG, b"response too large")
+        )
+
 
 class TestFillBuffer(unittest.TestCase):
     def setUp(self):

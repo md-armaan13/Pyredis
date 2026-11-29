@@ -66,6 +66,7 @@ class TestProcessCommand(unittest.TestCase):
             (b"set", b"k", b"v", b"x"),
             (b"del",),
             (b"del", b"a", b"b"),
+            (b"keys", b"x"),
         ]:
             with self.subTest(args=args):
                 self.assertEqual(self.run_cmd(*args), UNKNOWN)
@@ -75,6 +76,61 @@ class TestProcessCommand(unittest.TestCase):
 
     def test_malformed_payload_is_bad_request(self):
         self.assertEqual(self.run_payload(b"Hello, server!"), BAD_REQ)
+
+
+class TestKeys(unittest.TestCase):
+    def setUp(self):
+        db.g_map.clear()
+
+    def run_cmd(self, *args):
+        out = bytearray()
+        quiet(commands.process_command, req_payload(*args), out)
+        return decode(out)
+
+    def keys(self) -> list[bytes]:
+        # KEYS has no order, so return the keys sorted
+        reply = self.run_cmd(b"keys")
+        self.assertEqual(reply[0], "arr")
+        return sorted(item[1] for item in reply[1])
+
+    def test_empty_db(self):
+        self.assertEqual(self.run_cmd(b"keys"), ("arr", []))
+
+    def test_every_element_is_a_string(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.assertEqual(self.run_cmd(b"keys"), ("arr", [("str", b"k")]))
+
+    def test_lists_every_key(self):
+        for k in (b"a", b"b", b"c"):
+            self.run_cmd(b"set", k, b"v")
+        self.assertEqual(self.keys(), [b"a", b"b", b"c"])
+
+    def test_update_does_not_duplicate(self):
+        self.run_cmd(b"set", b"k", b"v1")
+        self.run_cmd(b"set", b"k", b"v2")
+        self.assertEqual(self.keys(), [b"k"])
+
+    def test_deleted_key_is_gone(self):
+        self.run_cmd(b"set", b"a", b"v")
+        self.run_cmd(b"set", b"b", b"v")
+        self.run_cmd(b"del", b"a")
+        self.assertEqual(self.keys(), [b"b"])
+
+    def test_binary_keys(self):
+        key = b"\x00\xff key"
+        self.run_cmd(b"set", key, b"v")
+        self.assertEqual(self.keys(), [key])
+
+    def test_mid_resize_lists_both_tables(self):
+        # Keep inserting until a resize is in progress, so keys sit in both tables
+        expected = []
+        while db.g_map.ht2 is None:
+            key = b"k%d" % len(expected)
+            self.run_cmd(b"set", key, b"v")
+            expected.append(key)
+        self.assertGreater(db.g_map.ht2.size, 0)
+        self.assertEqual(self.keys(), sorted(expected))
+        self.assertEqual(len(self.keys()), db.g_map.size())
 
 
 if __name__ == "__main__":

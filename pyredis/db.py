@@ -209,6 +209,18 @@ class HMap:
         self.ht2 = None
         self.resizing_pos = 0
 
+    def keys(self) -> list[bytes]:
+        """Return a list of all keys in the database."""
+        result = []
+        for table in (self.ht1, self.ht2):
+            if table is None:  # ht2 is None when not resizing
+                continue
+            for node in table.tab:
+                while node:
+                    result.append(node.key)
+                    node = node.next
+        return result
+
 
 # The keyspace. Commands only go through the functions below, so swapping
 # the storage only changes this file
@@ -226,3 +238,7 @@ def db_set(key: bytes, value: bytes) -> None:
 def db_del(key: bytes) -> bool:
     # True if the key existed
     return g_map.delete(key)
+
+
+def db_keys() -> list[bytes]:
+    return g_map.keys()
