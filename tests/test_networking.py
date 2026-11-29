@@ -1,5 +1,6 @@
 """Unit tests for pyredis/networking.py: buffers and the connection state machine,
 using a socketpair instead of a real server."""
+
 import os
 import select
 import socket
@@ -10,8 +11,22 @@ from unittest import mock
 
 from pyredis import db, networking
 from pyredis.networking import STATE_READ, STATE_WRITE, STATE_DELETE
-from pyredis.protocol import MAX_MSG_SIZE, RES_OK, RES_ERR
-from tests.helpers import BAD_REQ, NX, OK, make_conn, quiet, read_reply, recv_exact, reply, req, frame
+from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE
+from tests.helpers import (
+    BAD_REQ,
+    NIL,
+    OK,
+    frame,
+    make_conn,
+    quiet,
+    read_reply,
+    recv_exact,
+    req,
+    split_replies,
+)
+
+# Any framed reply, for tests that only move bytes around (a NIL reply)
+SOME_REPLY = frame(b"\x00")
 
 
 class TestProcessReadBuffer(unittest.TestCase):
@@ -51,7 +66,7 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
         self.assertEqual(self.conn.rbuf, b"")
-        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(split_replies(self.conn.wbuf), [OK])
         self.assertEqual(db.db_get(b"k"), b"v")
         self.assertEqual(db.g_map.size(), 1)
 
@@ -63,7 +78,7 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.conn.rbuf.extend(data[3:])
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
-        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(split_replies(self.conn.wbuf), [OK])
 
     def test_pipelined_requests_reply_in_order(self):
         self.conn.rbuf.extend(
@@ -72,27 +87,27 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
         self.assertEqual(self.conn.rbuf, b"")
-        self.assertEqual(self.conn.wbuf, OK + reply(RES_OK, b"v") + NX)
+        self.assertEqual(split_replies(self.conn.wbuf), [OK, ("str", b"v"), NIL])
 
     def test_complete_request_then_partial(self):
         partial = req(b"get", b"k")[:6]
         self.conn.rbuf.extend(req(b"set", b"k", b"v") + partial)
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)  # reply to first is ready
-        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(split_replies(self.conn.wbuf), [OK])
         self.assertEqual(self.conn.rbuf, partial)  # second kept for later
 
     def test_zero_length_frame_is_bad_request(self):
         self.conn.rbuf.extend(frame(b""))
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
-        self.assertEqual(self.conn.wbuf, BAD_REQ)
+        self.assertEqual(split_replies(self.conn.wbuf), [BAD_REQ])
 
     def test_malformed_payload_keeps_connection(self):
         self.conn.rbuf.extend(frame(b"Hello, server!") + req(b"get", b"k"))
         self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
-        self.assertEqual(self.conn.wbuf, BAD_REQ + NX)
+        self.assertEqual(split_replies(self.conn.wbuf), [BAD_REQ, NIL])
 
     def test_max_size_request_is_accepted(self):
         # nstr + (len + "set") + (len + "k") + (len + value) == MAX_MSG_SIZE
@@ -101,7 +116,7 @@ class TestProcessReadBuffer(unittest.TestCase):
         self.assertEqual(len(data), 4 + MAX_MSG_SIZE)
         self.conn.rbuf.extend(data)
         self.process()
-        self.assertEqual(self.conn.wbuf, OK)
+        self.assertEqual(split_replies(self.conn.wbuf), [OK])
         self.assertEqual(db.db_get(b"k"), value)
 
     def test_oversized_message_marks_delete(self):
@@ -118,7 +133,50 @@ class TestProcessReadBuffer(unittest.TestCase):
             self.process()
         self.assertEqual(self.conn.state, STATE_WRITE)
         self.assertEqual(self.conn.rbuf, b"")
-        self.assertEqual(self.conn.wbuf, reply(RES_ERR, b"internal error"))
+        self.assertEqual(
+            split_replies(self.conn.wbuf), [("err", ERR_UNKNOWN, b"internal error")]
+        )
+
+    def test_command_writing_partial_reply_then_failing(self):
+        # Half a reply must not leak out ahead of the error
+        def fail_midway(payload, out):
+            out.extend(b"\x02\x05\x00")
+            raise RuntimeError("boom")
+
+        with mock.patch.object(networking, "process_command", side_effect=fail_midway):
+            self.conn.rbuf.extend(req(b"get", b"k"))
+            self.process()
+        self.assertEqual(
+            split_replies(self.conn.wbuf), [("err", ERR_UNKNOWN, b"internal error")]
+        )
+
+    def test_oversized_reply_becomes_2big_error(self):
+        def huge_reply(payload, out):
+            out.extend(b"x" * (MAX_MSG_SIZE + 1))
+
+        with mock.patch.object(networking, "process_command", side_effect=huge_reply):
+            self.conn.rbuf.extend(req(b"get", b"k"))
+            self.process()
+        self.assertEqual(self.conn.state, STATE_WRITE)
+        self.assertEqual(
+            split_replies(self.conn.wbuf), [("err", ERR_2BIG, b"response too large")]
+        )
+
+    def test_max_size_reply_is_sent(self):
+        # A reply of exactly MAX_MSG_SIZE bytes is allowed
+        def max_reply(payload, out):
+            out.extend(
+                b"\x02"
+                + struct.pack("<I", MAX_MSG_SIZE - 5)
+                + b"x" * (MAX_MSG_SIZE - 5)
+            )
+
+        with mock.patch.object(networking, "process_command", side_effect=max_reply):
+            self.conn.rbuf.extend(req(b"get", b"k"))
+            self.process()
+        self.assertEqual(
+            split_replies(self.conn.wbuf), [("str", b"x" * (MAX_MSG_SIZE - 5))]
+        )
 
 
 class TestFillBuffer(unittest.TestCase):
@@ -170,13 +228,13 @@ class TestFlushBuffer(unittest.TestCase):
         self.peer.close()
 
     def test_full_send_returns_to_read(self):
-        self.conn.wbuf.extend(OK)
+        self.conn.wbuf.extend(SOME_REPLY)
         self.conn.state = STATE_WRITE
         networking.flush_buffer(self.conn)
         self.assertEqual(self.conn.state, STATE_READ)
         self.assertEqual(self.conn.wbuf, b"")
         self.assertEqual(self.conn.wbuf_sent, 0)
-        self.assertEqual(recv_exact(self.peer, len(OK)), OK)
+        self.assertEqual(recv_exact(self.peer, len(SOME_REPLY)), SOME_REPLY)
 
     def test_empty_wbuf_returns_to_read(self):
         self.conn.state = STATE_WRITE
@@ -212,7 +270,7 @@ class TestFlushBuffer(unittest.TestCase):
     def test_send_to_closed_peer_raises_oserror(self):
         # connection_io relies on this being an OSError so it can drop the client
         self.peer.close()
-        self.conn.wbuf.extend(OK)
+        self.conn.wbuf.extend(SOME_REPLY)
         self.conn.state = STATE_WRITE
         with self.assertRaises(OSError):
             networking.flush_buffer(self.conn)
@@ -238,14 +296,14 @@ class TestConnectionIO(unittest.TestCase):
         self.io(select.POLLIN)
         # Small reply: process_and_flush sends it right away
         self.assertEqual(self.conn.state, STATE_READ)
-        self.assertEqual(recv_exact(self.peer, len(OK)), OK)
+        self.assertEqual(read_reply(self.peer), OK)
         self.assertIn(self.conn.fd, self.connections)
 
     def test_get_reply_carries_value(self):
         self.peer.sendall(req(b"set", b"k", b"hello") + req(b"get", b"k"))
         self.io(select.POLLIN)
-        self.assertEqual(read_reply(self.peer), (RES_OK, b""))
-        self.assertEqual(read_reply(self.peer), (RES_OK, b"hello"))
+        self.assertEqual(read_reply(self.peer), OK)
+        self.assertEqual(read_reply(self.peer), ("str", b"hello"))
 
     def test_pollerr_removes_connection(self):
         fd = self.conn.fd
@@ -276,7 +334,7 @@ class TestConnectionIO(unittest.TestCase):
 
     def test_write_to_closed_peer_removes_connection(self):
         fd = self.conn.fd
-        self.conn.wbuf.extend(OK)
+        self.conn.wbuf.extend(SOME_REPLY)
         self.conn.state = STATE_WRITE
         self.peer.close()
         self.io(select.POLLOUT)

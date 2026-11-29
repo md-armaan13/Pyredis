@@ -3,7 +3,7 @@ import socket
 import struct
 
 from pyredis.commands import process_command
-from pyredis.protocol import MAX_MSG_SIZE, RES_ERR, encode_response
+from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE, _encode_err
 
 MAX_WBUF = 64 * 1024  # 64 KiB
 
@@ -111,15 +111,23 @@ def process_read_buffer(conn: Conn):
         # print("Received payload:", payload.decode('utf-8', errors='replace'))
 
         # Execute the Command
+        data = bytearray()
         try:
-            rescode, res_data = process_command(payload)
+            process_command(payload, data)
         except Exception as e:
             print("Command error", e)
-            rescode, res_data = RES_ERR, b"internal error"
+            data.clear()
+            _encode_err(data, ERR_UNKNOWN, "internal error")
+
+        if len(data) > MAX_MSG_SIZE:
+            print("Error: Response length exceeds maximum allowed size")
+            data.clear()
+            _encode_err(data, ERR_2BIG, "response too large")
 
         del conn.rbuf[: 4 + length]  # Remove processed data from rbuf
 
-        conn.wbuf.extend(encode_response(rescode, res_data))
+        conn.wbuf.extend(struct.pack("<I", len(data)))
+        conn.wbuf.extend(data)
 
     # All replies for this batch are buffered, switch to write if there is anything to send
     if conn.wbuf:

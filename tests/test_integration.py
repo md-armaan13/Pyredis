@@ -1,4 +1,5 @@
 """Integration tests: start the real server in a subprocess and talk to it over TCP."""
+
 import os
 import socket
 import struct
@@ -7,8 +8,8 @@ import sys
 import time
 import unittest
 
-from pyredis.protocol import MAX_MSG_SIZE, RES_OK, RES_ERR, RES_NX
-from tests.helpers import read_reply, req, frame
+from pyredis.protocol import MAX_MSG_SIZE
+from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, frame, read_reply, req
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -71,7 +72,7 @@ class TestServerIntegration(unittest.TestCase):
         self.socks.append(s)
         return s
 
-    def call(self, s, *args) -> tuple[int, bytes]:
+    def call(self, s, *args) -> tuple:
         s.sendall(req(*args))
         return read_reply(s)
 
@@ -84,34 +85,35 @@ class TestServerIntegration(unittest.TestCase):
 
     def test_set_get_del(self):
         s = self.client()
-        self.assertEqual(self.call(s, b"set", b"sgd", b"v"), (RES_OK, b""))
-        self.assertEqual(self.call(s, b"get", b"sgd"), (RES_OK, b"v"))
-        self.assertEqual(self.call(s, b"del", b"sgd"), (RES_OK, b""))
-        self.assertEqual(self.call(s, b"get", b"sgd"), (RES_NX, b""))
+        self.assertEqual(self.call(s, b"set", b"sgd", b"v"), OK)
+        self.assertEqual(self.call(s, b"get", b"sgd"), ("str", b"v"))
+        self.assertEqual(self.call(s, b"del", b"sgd"), ("int", 1))
+        self.assertEqual(self.call(s, b"get", b"sgd"), NIL)
 
     def test_del_twice(self):
         # Used to crash the whole server (cmd[6] IndexError)
         s = self.client()
-        self.assertEqual(self.call(s, b"del", b"twice"), (RES_OK, b""))
-        self.assertEqual(self.call(s, b"del", b"twice"), (RES_OK, b""))
+        self.call(s, b"set", b"twice", b"v")
+        self.assertEqual(self.call(s, b"del", b"twice"), ("int", 1))
+        self.assertEqual(self.call(s, b"del", b"twice"), ("int", 0))
 
     def test_data_shared_across_connections(self):
         a, b = self.client(), self.client()
         self.call(a, b"set", b"shared", b"from-a")
-        self.assertEqual(self.call(b, b"get", b"shared"), (RES_OK, b"from-a"))
+        self.assertEqual(self.call(b, b"get", b"shared"), ("str", b"from-a"))
 
     def test_binary_key_and_value(self):
         s = self.client()
         key, value = b"\x00\xffkey", bytes(range(256))
         self.call(s, b"set", key, value)
-        self.assertEqual(self.call(s, b"get", key), (RES_OK, value))
+        self.assertEqual(self.call(s, b"get", key), ("str", value))
 
     def test_errors_keep_connection_open(self):
         s = self.client()
-        self.assertEqual(self.call(s, b"foo"), (RES_ERR, b"Unknown cmd"))
+        self.assertEqual(self.call(s, b"foo"), UNKNOWN)
         s.sendall(frame(b"Hello, server!"))
-        self.assertEqual(read_reply(s), (RES_ERR, b"bad req"))
-        self.assertEqual(self.call(s, b"get", b"errs-nope"), (RES_NX, b""))
+        self.assertEqual(read_reply(s), BAD_REQ)
+        self.assertEqual(self.call(s, b"get", b"errs-nope"), NIL)
 
     def test_message_split_3_then_rest(self):
         s = self.client()
@@ -119,37 +121,37 @@ class TestServerIntegration(unittest.TestCase):
         s.sendall(data[:3])
         time.sleep(0.1)
         s.sendall(data[3:])
-        self.assertEqual(read_reply(s), (RES_OK, b""))
+        self.assertEqual(read_reply(s), OK)
 
     def test_one_byte_at_a_time(self):
         s = self.client()
         for b in req(b"get", b"slow-nope"):
             s.sendall(bytes([b]))
             time.sleep(0.005)
-        self.assertEqual(read_reply(s), (RES_NX, b""))
+        self.assertEqual(read_reply(s), NIL)
 
     def test_pipelined_requests(self):
         s = self.client()
         s.sendall(b"".join(req(b"set", b"pipe%d" % i, b"%d" % i) for i in range(100)))
         for _ in range(100):
-            self.assertEqual(read_reply(s), (RES_OK, b""))
+            self.assertEqual(read_reply(s), OK)
         s.sendall(b"".join(req(b"get", b"pipe%d" % i) for i in range(100)))
         for i in range(100):
-            self.assertEqual(read_reply(s), (RES_OK, b"%d" % i))
+            self.assertEqual(read_reply(s), ("str", b"%d" % i))
 
     def test_complete_then_partial_still_gets_reply(self):
         s = self.client()
         second = req(b"get", b"cp")
         s.sendall(req(b"set", b"cp", b"v") + second[:6])
-        self.assertEqual(read_reply(s), (RES_OK, b""))
+        self.assertEqual(read_reply(s), OK)
         s.sendall(second[6:])
-        self.assertEqual(read_reply(s), (RES_OK, b"v"))
+        self.assertEqual(read_reply(s), ("str", b"v"))
 
     def test_max_size_request(self):
         s = self.client()
         value = b"x" * (MAX_MSG_SIZE - 4 - 7 - 7 - 4)  # key "big" is 3 bytes
-        self.assertEqual(self.call(s, b"set", b"big", value), (RES_OK, b""))
-        self.assertEqual(self.call(s, b"get", b"big"), (RES_OK, value))
+        self.assertEqual(self.call(s, b"set", b"big", value), OK)
+        self.assertEqual(self.call(s, b"get", b"big"), ("str", value))
 
     def test_oversized_message_closes_connection(self):
         s = self.client()
@@ -168,25 +170,25 @@ class TestServerIntegration(unittest.TestCase):
         data = req(b"get", b"slow")
         slow.sendall(data[:5])  # stuck mid-message
         fast = self.client()
-        self.assertEqual(self.call(fast, b"set", b"slow", b"v"), (RES_OK, b""))
+        self.assertEqual(self.call(fast, b"set", b"slow", b"v"), OK)
         slow.sendall(data[5:])
-        self.assertEqual(read_reply(slow), (RES_OK, b"v"))
+        self.assertEqual(read_reply(slow), ("str", b"v"))
 
     def test_many_concurrent_clients(self):
         clients = [self.client() for _ in range(50)]
         for i, s in enumerate(clients):
             s.sendall(req(b"set", b"client%d" % i, b"%d" % i))
         for s in clients:
-            self.assertEqual(read_reply(s), (RES_OK, b""))
+            self.assertEqual(read_reply(s), OK)
         for i, s in enumerate(clients):
-            self.assertEqual(self.call(s, b"get", b"client%d" % i), (RES_OK, b"%d" % i))
+            self.assertEqual(self.call(s, b"get", b"client%d" % i), ("str", b"%d" % i))
 
     def test_client_disconnect_mid_message(self):
         s = self.client()
         s.sendall(req(b"set", b"never", b"finished")[:7])
         s.close()
         # server must still work for others
-        self.assertEqual(self.call(self.client(), b"get", b"never"), (RES_NX, b""))
+        self.assertEqual(self.call(self.client(), b"get", b"never"), NIL)
 
     def test_client_reset_does_not_kill_server(self):
         for _ in range(10):
@@ -194,13 +196,13 @@ class TestServerIntegration(unittest.TestCase):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             s.sendall(req(b"get", b"bye"))
             s.close()  # linger 0 -> RST instead of FIN
-        self.assertEqual(self.call(self.client(), b"get", b"bye"), (RES_NX, b""))
+        self.assertEqual(self.call(self.client(), b"get", b"bye"), NIL)
 
     def test_client_that_never_reads_replies(self):
         s = self.client()
         s.sendall(b"".join(req(b"get", b"x") for _ in range(1000)))
         s.close()
-        self.assertEqual(self.call(self.client(), b"get", b"x"), (RES_NX, b""))
+        self.assertEqual(self.call(self.client(), b"get", b"x"), NIL)
 
 
 if __name__ == "__main__":

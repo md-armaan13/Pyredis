@@ -1,11 +1,20 @@
 """Shared helpers for the test suite: build requests/replies, socket utilities."""
+
 import os
 import socket
 import struct
 import sys
 
 from pyredis.networking import Conn
-from pyredis.protocol import RES_ERR, RES_NX, RES_OK
+from pyredis.protocol import (
+    ERR_ARG,
+    ERR_UNKNOWN,
+    SER_ARR,
+    SER_ERR,
+    SER_INT,
+    SER_NIL,
+    SER_STR,
+)
 
 
 def frame(payload: bytes) -> bytes:
@@ -26,15 +35,59 @@ def req(*args: bytes) -> bytes:
     return frame(req_payload(*args))
 
 
-def reply(code: int, data: bytes = b"") -> bytes:
-    # Full response as sent on the wire
-    return frame(struct.pack("<I", code) + data)
+def _decode_at(body: bytes, pos: int) -> tuple[tuple, int]:
+    # Decode one tagged value at body[pos]; return (value, position after it).
+    # Written from the wire format, not from pyredis code, so it checks the server
+    tag = body[pos]
+    pos += 1
+    if tag == SER_NIL:
+        return ("nil",), pos
+    if tag == SER_STR:
+        (n,) = struct.unpack_from("<I", body, pos)
+        pos += 4
+        return ("str", body[pos : pos + n]), pos + n
+    if tag == SER_INT:
+        (v,) = struct.unpack_from("<q", body, pos)
+        return ("int", v), pos + 8
+    if tag == SER_ERR:
+        code, n = struct.unpack_from("<II", body, pos)
+        pos += 8
+        return ("err", code, body[pos : pos + n]), pos + n
+    if tag == SER_ARR:
+        (n,) = struct.unpack_from("<I", body, pos)
+        pos += 4
+        items = []
+        for _ in range(n):
+            item, pos = _decode_at(body, pos)
+            items.append(item)
+        return ("arr", items), pos
+    raise ValueError(f"unknown tag {tag}")
 
 
-OK = reply(RES_OK)
-NX = reply(RES_NX)
-BAD_REQ = reply(RES_ERR, b"bad req")
-UNKNOWN = reply(RES_ERR, b"Unknown cmd")
+def decode(body: bytes) -> tuple:
+    # One reply body -> ("nil",), ("str", b".."), ("int", n), ("err", code, b"msg")
+    # or ("arr", [...]). Fails if the body has bytes left over
+    value, pos = _decode_at(bytes(body), 0)
+    if pos != len(body):
+        raise ValueError(f"{len(body) - pos} trailing bytes after reply")
+    return value
+
+
+def split_replies(buf: bytes) -> list[tuple]:
+    # A buffer of framed replies (like Conn.wbuf) -> list of decoded values
+    out, pos = [], 0
+    while pos < len(buf):
+        (n,) = struct.unpack_from("<I", buf, pos)
+        pos += 4
+        out.append(decode(buf[pos : pos + n]))
+        pos += n
+    return out
+
+
+NIL = ("nil",)
+OK = ("str", b"OK")  # SET's reply
+BAD_REQ = ("err", ERR_ARG, b"bad request")
+UNKNOWN = ("err", ERR_UNKNOWN, b"unknown command")
 
 
 def recv_exact(sock: socket.socket, n: int, timeout: float = 3.0) -> bytes:
@@ -48,11 +101,9 @@ def recv_exact(sock: socket.socket, n: int, timeout: float = 3.0) -> bytes:
     return bytes(buf)
 
 
-def read_reply(sock: socket.socket) -> tuple[int, bytes]:
+def read_reply(sock: socket.socket) -> tuple:
     (length,) = struct.unpack("<I", recv_exact(sock, 4))
-    body = recv_exact(sock, length)
-    (code,) = struct.unpack("<I", body[:4])
-    return code, body[4:]
+    return decode(recv_exact(sock, length))
 
 
 def make_conn():
