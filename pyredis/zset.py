@@ -32,3 +32,29 @@ class ZSet:
     def size(self) -> int:
         """Number of members."""
         return len(self.index)
+
+    def add(self, name: bytes, score: float) -> bool:
+        """Add a member to the set, or update its score if it's already there."""
+        node = self.lookup(name)
+        if node is None:
+            node = ZNode(name, score)
+            self.index[name] = node
+            self.tree.insert(node)
+            return True
+
+        if node.score == score:
+            return False
+        self.tree.delete(node)
+        node.score = score
+        self.tree.insert(node)
+        return False
+
+    def remove(self, name: bytes) -> bool:
+        """Remove a member from the set."""
+        node = self.lookup(name)
+        if node is None:
+            return False
+
+        del self.index[name]
+        self.tree.delete(node)
+        return True

@@ -101,6 +101,18 @@ class AVLTree:
                 self._rotate_right(node.right)
             return self._rotate_left(node)
         return node
+    def _get_successor(self, node: AVLNode) -> AVLNode:
+        """Get the successor of a node."""
+        if not node:
+            return node
+
+        if not node.right:
+            return node
+
+        node = node.right
+        while node.left:
+            node = node.left
+        return node
 
     def insert(self, node: AVLNode) -> None:
         """Insert a node into the tree, rebalancing as needed."""
@@ -123,3 +135,69 @@ class AVLTree:
                 cur = cur.right
         while node:
             node = self.rebalance(node.parent)
+
+    def delete(self, node: AVLNode) -> None:
+        """Delete a node from the tree, rebalancing as needed."""
+        if not node:
+            return
+        if not node.left and not node.right:
+            if node.parent:
+                if node.parent.left is node:
+                    node.parent.left = None
+                else:
+                    node.parent.right = None
+            else:
+                self.root = None
+        elif not node.right:
+            if node.parent:
+                if node.parent.left is node:
+                    node.parent.left = node.left
+                else:
+                    node.parent.right = node.left
+            else:
+                self.root = node.left
+            node.left.parent = node.parent
+
+        elif not node.left:
+            if node.parent:
+                if node.parent.left is node:
+                    node.parent.left = node.right
+                else:
+                    node.parent.right = node.right
+            else:
+                self.root = node.right
+            node.right.parent = node.parent
+
+        else:
+            successor = self._get_successor(node)
+            self.delete(successor)
+            successor.left = node.left
+            successor.right = node.right
+            successor.parent = node.parent
+            successor.depth = node.depth
+            successor.cnt = node.cnt
+            if successor.left:
+                successor.left.parent = successor
+            if successor.right:
+                successor.right.parent = successor
+            if node.parent:
+                if node.parent.left is node:
+                    node.parent.left = successor
+                else:
+                    node.parent.right = successor
+            else:
+                self.root = successor
+            self._reset(node)
+            return
+
+        cur = node
+        while cur:
+            cur = self.rebalance(cur.parent)
+        self._reset(node)
+
+    def _reset(self, node: AVLNode) -> None:
+        """Clear a removed node's links so it can be inserted again."""
+        node.left = node.right = node.parent = None
+        node.depth = node.cnt = 1
+
+
