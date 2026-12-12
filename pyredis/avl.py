@@ -1,0 +1,125 @@
+from typing import Optional
+
+
+class AVLNode:
+    """A node in an AVL tree."""
+
+    def __init__(self):
+        self.depth = 1
+        self.cnt = 1
+        self.left: Optional["AVLNode"] = None
+        self.right: Optional["AVLNode"] = None
+        self.parent: Optional["AVLNode"] = None
+
+
+class AVLTree:
+    """An AVL tree."""
+
+    def __init__(self):
+        self.root: Optional[AVLNode] = None
+
+    def get_depth(self, node: Optional[AVLNode]) -> int:
+        return node.depth if node else 0
+
+    def get_balance(self, node: Optional[AVLNode]) -> int:
+        return self.get_depth(node.left) - self.get_depth(node.right)
+
+    def get_cnt(self, node: Optional[AVLNode]) -> int:
+        return node.cnt if node else 0
+
+    def _update_depth(self, node: AVLNode) -> None:
+        node.depth = max(self.get_depth(node.left), self.get_depth(node.right)) + 1
+
+    def _update_cnt(self, node: AVLNode) -> None:
+        node.cnt = self.get_cnt(node.left) + self.get_cnt(node.right) + 1
+
+    def _rotate_left(self, node: AVLNode) -> AVLNode:
+        """Rotate left, updating depths and counts."""
+        if not node or not node.right:
+            return node
+        right = node.right
+        node.right = right.left
+        if right.left:
+            right.left.parent = node
+        right.parent = node.parent
+        if node.parent:
+            if node.parent.left is node:
+                node.parent.left = right
+            else:
+                node.parent.right = right
+        else:
+            self.root = right
+
+        right.left = node
+        node.parent = right
+        self._update_depth(node)
+        self._update_depth(right)
+        self._update_cnt(node)
+        self._update_cnt(right)
+
+        return right
+
+    def _rotate_right(self, node: AVLNode) -> AVLNode:
+        """Rotate right, updating depths and counts."""
+        if not node or not node.left:
+            return node
+        left = node.left
+        node.left = left.right
+        if left.right:
+            left.right.parent = node
+        left.parent = node.parent
+        if node.parent:
+            if node.parent.left is node:
+                node.parent.left = left
+            else:
+                node.parent.right = left
+        else:
+            self.root = left
+
+        left.right = node
+        node.parent = left
+        self._update_depth(node)
+        self._update_depth(left)
+        self._update_cnt(node)
+        self._update_cnt(left)
+
+        return left
+
+    def rebalance(self, node: AVLNode) -> AVLNode:
+        """Rebalance the tree, starting at node."""
+        if not node:
+            return node
+        self._update_depth(node)
+        self._update_cnt(node)
+        balance = self.get_balance(node)
+        if balance > 1:
+            if self.get_balance(node.left) < 0:
+                self._rotate_left(node.left)
+            return self._rotate_right(node)
+        elif balance < -1:
+            if self.get_balance(node.right) > 0:
+                self._rotate_right(node.right)
+            return self._rotate_left(node)
+        return node
+
+    def insert(self, node: AVLNode) -> None:
+        """Insert a node into the tree, rebalancing as needed."""
+        if not self.root:
+            self.root = node
+            return
+        cur = self.root
+        while True:
+            if node < cur:
+                if not cur.left:
+                    cur.left = node
+                    node.parent = cur
+                    break
+                cur = cur.left
+            else:
+                if not cur.right:
+                    cur.right = node
+                    node.parent = cur
+                    break
+                cur = cur.right
+        while node:
+            node = self.rebalance(node.parent)
