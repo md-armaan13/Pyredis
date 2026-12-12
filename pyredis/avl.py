@@ -201,3 +201,13 @@ class AVLTree:
         node.depth = node.cnt = 1
 
 
+    def rank(self, node: AVLNode) -> int:
+        """Get the rank of a node."""
+        if not node:
+            return 0
+        rank = self.get_cnt(node.left)
+        while node.parent:
+            if node is node.parent.right:
+                rank += self.get_cnt(node.parent.left) + 1
+            node = node.parent
+        return rank

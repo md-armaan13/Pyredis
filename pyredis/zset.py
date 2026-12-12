@@ -58,3 +58,9 @@ class ZSet:
         del self.index[name]
         self.tree.delete(node)
         return True
+
+    def rank(self, name: bytes) -> Optional[int]:
+      node = self.lookup(name)
+      if node is None:
+          return None
+      return self.tree.rank(node)
