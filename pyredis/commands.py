@@ -1,6 +1,9 @@
+import math
+
 from pyredis.db import db_del, db_get, db_keys, db_set
 from pyredis.protocol import (
     ERR_ARG,
+    ERR_TYPE,
     ERR_UNKNOWN,
     _encode_arr,
     _encode_err,
@@ -9,14 +12,19 @@ from pyredis.protocol import (
     _encode_str,
     parse_req,
 )
+from pyredis.zset import ZSet
 
 
 def _get(cmd: list[bytes], data: bytearray) -> None:
     value = db_get(cmd[1])
-    if value is None:
-        _encode_nill(data)
+    if isinstance(value, bytes):
+        if value is None:
+            _encode_nill(data)
+        else:
+            _encode_str(data, value)
     else:
-        _encode_str(data, value)
+        _encode_err(data, ERR_TYPE, "expect string")
+        return
 
 
 def _set(cmd: list[bytes], data: bytearray) -> None:
@@ -35,6 +43,29 @@ def _keys(data: bytearray) -> None:
     for key in keys:
         _encode_str(data, key)
 
+def _zadd(cmd: list[bytes], data: bytearray) -> None:
+    key, score, member = cmd[1], cmd[2], cmd[3]
+    try:
+        score = float(score)
+        if math.isnan(score):
+            _encode_err(data, ERR_ARG, "expect float")
+            return
+    except ValueError:
+        _encode_err(data, ERR_ARG, "expect float")
+        return
+    zset = db_get(key)
+    added = 0
+    if zset is None:
+        zset = ZSet()
+        added = zset.add(member, score)
+        db_set(key, zset)
+    else:
+        if isinstance(zset, ZSet):
+            added = zset.add(member, score)
+        else:
+            _encode_err(data, ERR_TYPE, "expect zset")
+            return
+    _encode_int(data, added)
 
 def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
@@ -53,5 +84,7 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
         _del(cmd, data)
     elif len(cmd) == 1 and cmd_name == b"keys":
         _keys(data)
+    elif len(cmd) == 4 and cmd_name == b"zadd":
+        _zadd(cmd, data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")

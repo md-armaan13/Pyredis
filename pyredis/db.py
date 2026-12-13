@@ -1,5 +1,7 @@
 from typing import Optional
 
+from pyredis.zset import ZSet
+
 K_RESIZING_WORK = 128  # move at most 128 nodes per command
 K_MAX_LOAD_FACTOR = 8  # grow when there are 8 nodes per bucket on average
 
@@ -161,7 +163,7 @@ class HMap:
                 return (self.ht2, prev, node)
         return (None, None, None)
 
-    def lookup(self, key: bytes) -> Optional[bytes]:
+    def lookup(self, key: bytes) -> Optional[bytes] | ZSet | None:
         """Find a key and return its value, or None if the key is missing."""
         self._help_resizing()
         hcode = self.fnv1a_hash(key)

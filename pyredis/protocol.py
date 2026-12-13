@@ -9,12 +9,13 @@ SER_ERR = 1
 SER_STR = 2
 SER_INT = 3
 SER_ARR = 4
+SER_DBL = 5
 
 # ERROR CODES
 ERR_UNKNOWN = 1
 ERR_2BIG = 2
 ERR_ARG = 3
-
+ERR_TYPE = 4
 
 def _encode_nill(data: bytearray) -> None:
     """Encodes a SER_NIL response."""
@@ -50,6 +51,10 @@ def _encode_err(data: bytearray, code: int, msg: str) -> None:
     data.extend(struct.pack("<I", len(msg_bytes)))
     data.extend(msg_bytes)
 
+def _encode_dbl(data: bytearray, d: float) -> None:
+    """Encodes a SER_DBL response (1-byte tag + 8-byte double)."""
+    data.append(SER_DBL)
+    data.extend(struct.pack("<d", d))
 
 def parse_req(data: bytes) -> Optional[list[bytes]]:
 
