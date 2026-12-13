@@ -64,3 +64,32 @@ class ZSet:
       if node is None:
           return None
       return self.tree.rank(node)
+
+    def seek(self, score: float, name: bytes) -> Optional[ZNode]:
+        """Return the first member ≥ (score,name), or None"""
+        candidate = None
+        node = self.tree.root
+        if node is None:
+            return None
+        while node:
+            if (node.score, node.name) >= (score, name):
+                candidate = node
+                node = node.left
+            else:
+                node = node.right
+        return candidate
+
+    def query(self, score: float, name: bytes, offset: int, limit: int) -> list[ZNode]:
+        """Return the members in the range [offset, offset+limit)."""
+        start = self.seek(score, name)
+        if start is None:
+            return []
+        r = self.tree.rank(start) + offset
+        result = []
+        while len(result) < limit:
+            node = self.tree.select(r)
+            if node is None:
+                break
+            result.append(node)
+            r += 1
+        return result

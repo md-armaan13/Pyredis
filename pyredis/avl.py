@@ -211,3 +211,21 @@ class AVLTree:
                 rank += self.get_cnt(node.parent.left) + 1
             node = node.parent
         return rank
+
+    def select(self, rank: int) -> Optional[AVLNode]:
+        """Select a node by rank."""
+        if not self.root:
+            return None
+        if rank < 0:
+            return None
+        node = self.root
+        while node:
+            left_cnt = self.get_cnt(node.left)
+            if rank < left_cnt:
+                node = node.left
+            elif rank > left_cnt:
+                rank -= left_cnt + 1
+                node = node.right
+            else:
+                return node
+        return None
