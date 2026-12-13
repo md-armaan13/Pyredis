@@ -6,6 +6,7 @@ from pyredis.protocol import (
     ERR_TYPE,
     ERR_UNKNOWN,
     _encode_arr,
+    _encode_dbl,
     _encode_err,
     _encode_int,
     _encode_nill,
@@ -17,15 +18,12 @@ from pyredis.zset import ZSet
 
 def _get(cmd: list[bytes], data: bytearray) -> None:
     value = db_get(cmd[1])
-    if isinstance(value, bytes):
-        if value is None:
-            _encode_nill(data)
-        else:
-            _encode_str(data, value)
+    if value is None:
+        _encode_nill(data)
+    elif isinstance(value, bytes):
+        _encode_str(data, value)
     else:
         _encode_err(data, ERR_TYPE, "expect string")
-        return
-
 
 def _set(cmd: list[bytes], data: bytearray) -> None:
     key, value = cmd[1], cmd[2]
@@ -67,6 +65,21 @@ def _zadd(cmd: list[bytes], data: bytearray) -> None:
             return
     _encode_int(data, added)
 
+def _zscore(cmd: list[bytes], data: bytearray) -> None:
+    key , member = cmd[1], cmd[2]
+    zset = db_get(key)
+    if zset is None:
+        _encode_nill(data)
+        return
+    if isinstance(zset, ZSet):
+        node = zset.lookup(member)
+        if node is None:
+            _encode_nill(data)
+        else:
+            _encode_dbl(data, node.score)
+    else:
+        _encode_err(data, ERR_TYPE, "expect zset")
+
 def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
 
@@ -86,5 +99,7 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
         _keys(data)
     elif len(cmd) == 4 and cmd_name == b"zadd":
         _zadd(cmd, data)
+    elif len(cmd) == 3 and cmd_name == b"zscore":
+        _zscore(cmd, data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")
