@@ -80,6 +80,20 @@ def _zscore(cmd: list[bytes], data: bytearray) -> None:
     else:
         _encode_err(data, ERR_TYPE, "expect zset")
 
+def _zrem(cmd: list[bytes], data: bytearray) -> None:
+    key, member = cmd[1], cmd[2]
+    zset = db_get(key)
+    if zset is None:
+        _encode_int(data, 0)
+        return
+    if isinstance(zset, ZSet):
+        removed = zset.remove(member)
+        if(zset.size() == 0):
+            db_del(key)
+        _encode_int(data, removed)
+    else:
+        _encode_err(data, ERR_TYPE, "expect zset")
+
 def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
 
@@ -101,5 +115,7 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
         _zadd(cmd, data)
     elif len(cmd) == 3 and cmd_name == b"zscore":
         _zscore(cmd, data)
+    elif len(cmd) == 3 and cmd_name == b"zrem":
+        _zrem(cmd, data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")
