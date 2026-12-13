@@ -3,7 +3,13 @@
 import unittest
 
 from pyredis import commands, db
+from pyredis.protocol import ERR_ARG, ERR_TYPE
+from pyredis.zset import ZSet
 from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, decode, quiet, req_payload
+
+EXPECT_FLOAT = ("err", ERR_ARG, b"expect float")
+EXPECT_ZSET = ("err", ERR_TYPE, b"expect zset")
+EXPECT_STRING = ("err", ERR_TYPE, b"expect string")
 
 
 class TestProcessCommand(unittest.TestCase):
@@ -131,6 +137,128 @@ class TestKeys(unittest.TestCase):
         self.assertGreater(db.g_map.ht2.size, 0)
         self.assertEqual(self.keys(), sorted(expected))
         self.assertEqual(len(self.keys()), db.g_map.size())
+
+
+class TestSortedSetCommands(unittest.TestCase):
+    def setUp(self):
+        db.g_map.clear()
+
+    def run_cmd(self, *args):
+        out = bytearray()
+        quiet(commands.process_command, req_payload(*args), out)
+        return decode(out)
+
+    def zset(self, key: bytes) -> ZSet:
+        value = db.db_get(key)
+        self.assertIsInstance(value, ZSet)
+        return value
+
+    # ZADD
+
+    def test_zadd_creates_the_key(self):
+        self.assertEqual(self.run_cmd(b"zadd", b"exam", b"50", b"alice"), ("int", 1))
+        self.assertEqual(self.zset(b"exam").lookup(b"alice").score, 50.0)
+
+    def test_zadd_new_member_vs_update(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.assertEqual(self.run_cmd(b"zadd", b"exam", b"30", b"bob"), ("int", 1))
+        self.assertEqual(self.run_cmd(b"zadd", b"exam", b"90", b"alice"), ("int", 0))
+        self.assertEqual(self.run_cmd(b"zadd", b"exam", b"90", b"alice"), ("int", 0))
+        self.assertEqual(self.run_cmd(b"zscore", b"exam", b"alice"), ("dbl", 90.0))
+        self.assertEqual(self.zset(b"exam").size(), 2)
+
+    def test_zadd_score_formats(self):
+        for text, value in [
+            (b"3.75", 3.75),
+            (b"-12", -12.0),
+            (b"1e3", 1000.0),
+            (b"inf", float("inf")),
+            (b"-inf", float("-inf")),
+        ]:
+            with self.subTest(score=text):
+                self.run_cmd(b"zadd", b"exam", text, b"m")
+                self.assertEqual(self.run_cmd(b"zscore", b"exam", b"m"), ("dbl", value))
+
+    def test_zadd_bad_score(self):
+        for text in (b"abc", b"", b"nan", b"NaN"):
+            with self.subTest(score=text):
+                self.assertEqual(self.run_cmd(b"zadd", b"exam", text, b"m"), EXPECT_FLOAT)
+        self.assertIsNone(db.db_get(b"exam"))  # no empty set left behind
+
+    def test_zadd_on_string_key(self):
+        self.run_cmd(b"set", b"city", b"delhi")
+        self.assertEqual(self.run_cmd(b"zadd", b"city", b"1", b"x"), EXPECT_ZSET)
+        self.assertEqual(self.run_cmd(b"get", b"city"), ("str", b"delhi"))
+
+    def test_zadd_on_empty_string_key(self):
+        self.run_cmd(b"set", b"k", b"")
+        self.assertEqual(self.run_cmd(b"zadd", b"k", b"1", b"x"), EXPECT_ZSET)
+        self.assertEqual(self.run_cmd(b"get", b"k"), ("str", b""))
+
+    # ZSCORE
+
+    def test_zscore(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.assertEqual(self.run_cmd(b"zscore", b"exam", b"alice"), ("dbl", 50.0))
+        self.assertEqual(self.run_cmd(b"zscore", b"exam", b"nobody"), NIL)
+        self.assertEqual(self.run_cmd(b"zscore", b"missing", b"alice"), NIL)
+
+    def test_zscore_on_string_key(self):
+        self.run_cmd(b"set", b"city", b"delhi")
+        self.assertEqual(self.run_cmd(b"zscore", b"city", b"x"), EXPECT_ZSET)
+
+    # ZREM
+
+    def test_zrem(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.run_cmd(b"zadd", b"exam", b"30", b"bob")
+        self.assertEqual(self.run_cmd(b"zrem", b"exam", b"bob"), ("int", 1))
+        self.assertEqual(self.run_cmd(b"zrem", b"exam", b"bob"), ("int", 0))
+        self.assertEqual(self.run_cmd(b"zrem", b"exam", b"nobody"), ("int", 0))
+        self.assertEqual(self.run_cmd(b"zrem", b"missing", b"x"), ("int", 0))
+        self.assertEqual(self.run_cmd(b"zscore", b"exam", b"bob"), NIL)
+
+    def test_zrem_last_member_deletes_the_key(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.run_cmd(b"zrem", b"exam", b"alice")
+        self.assertIsNone(db.db_get(b"exam"))
+        self.assertEqual(self.run_cmd(b"keys"), ("arr", []))
+        self.assertEqual(self.run_cmd(b"zadd", b"exam", b"1", b"new"), ("int", 1))
+
+    def test_zrem_on_string_key(self):
+        self.run_cmd(b"set", b"city", b"delhi")
+        self.assertEqual(self.run_cmd(b"zrem", b"city", b"x"), EXPECT_ZSET)
+        self.assertEqual(self.run_cmd(b"get", b"city"), ("str", b"delhi"))
+
+    # Sorted-set keys and the string commands
+
+    def test_get_on_sorted_set_key(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.assertEqual(self.run_cmd(b"get", b"exam"), EXPECT_STRING)
+
+    def test_set_replaces_sorted_set(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.assertEqual(self.run_cmd(b"set", b"exam", b"v"), OK)
+        self.assertEqual(self.run_cmd(b"get", b"exam"), ("str", b"v"))
+        self.assertEqual(self.run_cmd(b"zscore", b"exam", b"alice"), EXPECT_ZSET)
+
+    def test_del_and_keys_include_sorted_sets(self):
+        self.run_cmd(b"zadd", b"exam", b"50", b"alice")
+        self.assertEqual(self.run_cmd(b"keys"), ("arr", [("str", b"exam")]))
+        self.assertEqual(self.run_cmd(b"del", b"exam"), ("int", 1))
+        self.assertEqual(self.run_cmd(b"zscore", b"exam", b"alice"), NIL)
+
+    def test_wrong_arg_count(self):
+        for args in [
+            (b"zadd", b"exam", b"1"),
+            (b"zadd", b"exam", b"1", b"a", b"extra"),
+            (b"zscore", b"exam"),
+            (b"zscore", b"exam", b"a", b"extra"),
+            (b"zrem", b"exam"),
+            (b"zrem", b"exam", b"a", b"extra"),
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cmd(*args), UNKNOWN)
 
 
 if __name__ == "__main__":

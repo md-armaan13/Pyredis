@@ -10,6 +10,7 @@ from pyredis.protocol import (
     ERR_ARG,
     ERR_UNKNOWN,
     SER_ARR,
+    SER_DBL,
     SER_ERR,
     SER_INT,
     SER_NIL,
@@ -49,6 +50,9 @@ def _decode_at(body: bytes, pos: int) -> tuple[tuple, int]:
     if tag == SER_INT:
         (v,) = struct.unpack_from("<q", body, pos)
         return ("int", v), pos + 8
+    if tag == SER_DBL:
+        (v,) = struct.unpack_from("<d", body, pos)
+        return ("dbl", v), pos + 8
     if tag == SER_ERR:
         code, n = struct.unpack_from("<II", body, pos)
         pos += 8
@@ -65,7 +69,7 @@ def _decode_at(body: bytes, pos: int) -> tuple[tuple, int]:
 
 
 def decode(body: bytes) -> tuple:
-    # One reply body -> ("nil",), ("str", b".."), ("int", n), ("err", code, b"msg")
+    # One reply body -> ("nil",), ("str", b".."), ("int", n), ("dbl", x), ("err", code, b"msg")
     # or ("arr", [...]). Fails if the body has bytes left over
     value, pos = _decode_at(bytes(body), 0)
     if pos != len(body):
