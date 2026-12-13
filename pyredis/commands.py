@@ -94,6 +94,39 @@ def _zrem(cmd: list[bytes], data: bytearray) -> None:
     else:
         _encode_err(data, ERR_TYPE, "expect zset")
 
+def _zquery(cmd: list[bytes], data: bytearray) -> None:
+    key, score, name, offset, limit = cmd[1], cmd[2], cmd[3], cmd[4], cmd[5]
+    try:
+
+        offset = int(offset)
+        limit = int(limit)
+    except ValueError:
+        _encode_err(data, ERR_ARG, "expect int")
+        return
+    try:
+        score = float(score)
+        if math.isnan(score):
+            _encode_err(data, ERR_ARG, "expect float")
+            return
+    except ValueError:
+        _encode_err(data, ERR_ARG, "expect float")
+        return
+
+    zset = db_get(key)
+    if zset is None:
+        _encode_arr(data, 0)
+        return
+    elif not isinstance(zset, ZSet):
+        _encode_err(data, ERR_TYPE, "expect zset")
+        return
+    nodes = zset.query(score, name, offset, limit)
+    _encode_arr(data, 2 * len(nodes))
+    for node in nodes:
+        _encode_str(data, node.name)
+        _encode_dbl(data, node.score)
+
+
+
 def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
 
@@ -117,5 +150,7 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
         _zscore(cmd, data)
     elif len(cmd) == 3 and cmd_name == b"zrem":
         _zrem(cmd, data)
+    elif len(cmd) == 6 and cmd_name == b"zquery":
+        _zquery(cmd, data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")
