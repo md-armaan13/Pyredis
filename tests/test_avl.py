@@ -167,5 +167,33 @@ class TestRank(unittest.TestCase):
         self.assertEqual([tree.rank(n) for n in alive], list(range(len(alive))))
 
 
+class TestSelect(unittest.TestCase):
+    def test_every_position(self):
+        for size in range(61):
+            tree, nodes = build(range(size))
+            for i, n in enumerate(nodes):
+                self.assertIs(tree.select(i), n)
+
+    def test_out_of_range(self):
+        self.assertIsNone(AVLTree().select(0))
+        tree, _ = build(range(7))
+        for r in (-1, -100, 7, 100):
+            with self.subTest(r=r):
+                self.assertIsNone(tree.select(r))
+
+    def test_select_is_the_reverse_of_rank(self):
+        rng = random.Random(5)
+        tree, alive = AVLTree(), []
+        for _ in range(2000):
+            if alive and rng.random() < 0.4:
+                tree.delete(alive.pop(rng.randrange(len(alive))))
+            else:
+                n = Data(rng.randrange(10**6))
+                tree.insert(n)
+                alive.append(n)
+        for n in alive:
+            self.assertIs(tree.select(tree.rank(n)), n)
+
+
 if __name__ == "__main__":
     unittest.main()

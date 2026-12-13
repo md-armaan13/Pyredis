@@ -10,6 +10,7 @@ from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, decode, quiet, req_payload
 EXPECT_FLOAT = ("err", ERR_ARG, b"expect float")
 EXPECT_ZSET = ("err", ERR_TYPE, b"expect zset")
 EXPECT_STRING = ("err", ERR_TYPE, b"expect string")
+EXPECT_INT = ("err", ERR_ARG, b"expect int")
 
 
 class TestProcessCommand(unittest.TestCase):
@@ -248,8 +249,59 @@ class TestSortedSetCommands(unittest.TestCase):
         self.assertEqual(self.run_cmd(b"del", b"exam"), ("int", 1))
         self.assertEqual(self.run_cmd(b"zscore", b"exam", b"alice"), NIL)
 
+    # ZQUERY
+
+    def fill_board(self):
+        for name, score in [(b"amy", b"10"), (b"ben", b"20"), (b"cat", b"30"), (b"dan", b"40"),
+                            (b"eve", b"50"), (b"fay", b"60"), (b"gus", b"70")]:
+            self.run_cmd(b"zadd", b"board", score, name)
+
+    def test_zquery_reply_is_name_score_pairs(self):
+        self.fill_board()
+        self.assertEqual(
+            self.run_cmd(b"zquery", b"board", b"40", b"", b"1", b"2"),
+            ("arr", [("str", b"eve"), ("dbl", 50.0), ("str", b"fay"), ("dbl", 60.0)]),
+        )
+
+    def test_zquery_examples(self):
+        self.fill_board()
+        for args, expected in [
+            ((b"40", b"", b"0", b"3"), [b"dan", b"eve", b"fay"]),
+            ((b"40", b"", b"-2", b"3"), [b"ben", b"cat", b"dan"]),
+            ((b"45", b"", b"0", b"10"), [b"eve", b"fay", b"gus"]),
+            ((b"-inf", b"", b"3", b"3"), [b"dan", b"eve", b"fay"]),
+            ((b"40", b"dan", b"1", b"10"), [b"eve", b"fay", b"gus"]),
+            ((b"100", b"", b"0", b"5"), []),
+            ((b"40", b"", b"0", b"0"), []),
+        ]:
+            with self.subTest(args=args):
+                kind, items = self.run_cmd(b"zquery", b"board", *args)
+                self.assertEqual(kind, "arr")
+                self.assertEqual([item[1] for item in items[::2]], expected)
+
+    def test_zquery_missing_key(self):
+        self.assertEqual(self.run_cmd(b"zquery", b"missing", b"0", b"", b"0", b"5"), ("arr", []))
+
+    def test_zquery_on_string_key(self):
+        self.run_cmd(b"set", b"city", b"delhi")
+        self.assertEqual(self.run_cmd(b"zquery", b"city", b"0", b"", b"0", b"5"), EXPECT_ZSET)
+
+    def test_zquery_bad_arguments(self):
+        self.fill_board()
+        for args, expected in [
+            ((b"abc", b"", b"0", b"3"), EXPECT_FLOAT),
+            ((b"nan", b"", b"0", b"3"), EXPECT_FLOAT),
+            ((b"40", b"", b"x", b"3"), EXPECT_INT),
+            ((b"40", b"", b"1.5", b"3"), EXPECT_INT),
+            ((b"40", b"", b"0", b"many"), EXPECT_INT),
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cmd(b"zquery", b"board", *args), expected)
+
     def test_wrong_arg_count(self):
         for args in [
+            (b"zquery", b"board", b"0", b"", b"0"),
+            (b"zquery", b"board", b"0", b"", b"0", b"5", b"extra"),
             (b"zadd", b"exam", b"1"),
             (b"zadd", b"exam", b"1", b"a", b"extra"),
             (b"zscore", b"exam"),

@@ -1,5 +1,6 @@
 """Unit tests for pyredis/zset.py: members ordered by (score, name)."""
 
+import bisect
 import random
 import unittest
 
@@ -118,6 +119,94 @@ class TestRandom(unittest.TestCase):
         self.assertEqual(members(z), expected)
         for rank, (name, _) in enumerate(expected):
             self.assertEqual(z.rank(name), rank)
+
+
+BOARD = [(b"amy", 10.0), (b"ben", 20.0), (b"cat", 30.0), (b"dan", 40.0),
+         (b"eve", 50.0), (b"fay", 60.0), (b"gus", 70.0)]
+INF = float("inf")
+
+
+def board() -> ZSet:
+    z = ZSet()
+    for name, score in BOARD:
+        z.add(name, score)
+    return z
+
+
+def names(nodes) -> list[bytes]:
+    return [n.name for n in nodes]
+
+
+class TestSeek(unittest.TestCase):
+    def setUp(self):
+        self.z = board()
+
+    def test_seek(self):
+        for score, name, expected in [
+            (40.0, b"", b"dan"),     # exact score
+            (45.0, b"", b"eve"),     # between scores: the next one up
+            (-INF, b"", b"amy"),     # before everything
+            (40.0, b"dan", b"dan"),  # an exact match counts as >=
+            (40.0, b"danny", b"eve"),  # just past dan
+        ]:
+            with self.subTest(score=score, name=name):
+                self.assertEqual(self.z.seek(score, name).name, expected)
+
+    def test_seek_past_the_end(self):
+        self.assertIsNone(self.z.seek(100.0, b""))
+        self.assertIsNone(self.z.seek(70.0, b"zz"))
+        self.assertIsNone(ZSet().seek(0.0, b""))
+
+
+class TestQuery(unittest.TestCase):
+    def setUp(self):
+        self.z = board()
+
+    def test_query(self):
+        for args, expected in [
+            ((40.0, b"", 0, 3), [b"dan", b"eve", b"fay"]),
+            ((40.0, b"", 1, 2), [b"eve", b"fay"]),
+            ((40.0, b"", -2, 3), [b"ben", b"cat", b"dan"]),
+            ((45.0, b"", 0, 10), [b"eve", b"fay", b"gus"]),  # fewer than limit left
+            ((40.0, b"dan", 1, 10), [b"eve", b"fay", b"gus"]),  # continue after dan
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(names(self.z.query(*args)), expected)
+
+    def test_pages(self):
+        pages = [names(self.z.query(-INF, b"", offset, 3)) for offset in (0, 3, 6, 9)]
+        self.assertEqual(
+            pages, [[b"amy", b"ben", b"cat"], [b"dan", b"eve", b"fay"], [b"gus"], []]
+        )
+
+    def test_empty_results(self):
+        self.assertEqual(self.z.query(100.0, b"", 0, 5), [])   # nothing >= start
+        self.assertEqual(self.z.query(40.0, b"", 0, 0), [])    # limit 0
+        self.assertEqual(self.z.query(40.0, b"", 0, -1), [])   # negative limit
+        self.assertEqual(self.z.query(40.0, b"", -10, 3), [])  # moved before the start
+        self.assertEqual(self.z.query(40.0, b"", 10, 3), [])   # moved past the end
+        self.assertEqual(ZSet().query(0.0, b"", 0, 5), [])
+
+    def test_matches_a_sorted_list(self):
+        rng = random.Random(7)
+        for _ in range(100):
+            z, ref = ZSet(), {}
+            for _ in range(rng.randrange(60)):
+                name = b"m%02d" % rng.randrange(50)
+                score = float(rng.randrange(12))
+                z.add(name, score)
+                ref[name] = score
+            order = sorted((score, name) for name, score in ref.items())
+            for _ in range(20):
+                start = (float(rng.randrange(-1, 14)),
+                         b"m%02d" % rng.randrange(50) if rng.random() < 0.5 else b"")
+                offset, limit = rng.randrange(-5, 8), rng.randrange(-1, 8)
+                i = bisect.bisect_left(order, start)
+                if i == len(order) or i + offset < 0:
+                    expected = []
+                else:
+                    expected = [n for _, n in order[i + offset : i + offset + max(limit, 0)]]
+                self.assertEqual(names(z.query(*start, offset, limit)), expected)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from unittest import mock
 from pyredis import db, networking
 from pyredis.networking import STATE_READ, STATE_WRITE, STATE_DELETE
 from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE
+from pyredis.zset import ZSet
 from tests.helpers import (
     BAD_REQ,
     NIL,
@@ -197,6 +198,29 @@ class TestProcessReadBuffer(unittest.TestCase):
         # 5 + 13 * 315 = 4100 bytes > MAX_MSG_SIZE
         self.assertEqual(
             self.keys_reply_for(315), ("err", ERR_2BIG, b"response too large")
+        )
+
+    def zquery_reply_for(self, limit: int) -> tuple:
+        # Members with 4-byte names: each costs 9 bytes (str) + 9 bytes (dbl)
+        z = ZSet()
+        for i in range(300):
+            z.add(b"m%03d" % i, float(i))
+        db.db_set(b"z", z)
+        self.conn.rbuf.extend(req(b"zquery", b"z", b"-inf", b"", b"0", b"%d" % limit))
+        self.process()
+        [reply] = split_replies(self.conn.wbuf)
+        return reply
+
+    def test_zquery_reply_that_fits_is_sent(self):
+        # 5 + 18 * 227 = 4091 bytes
+        reply = self.zquery_reply_for(227)
+        self.assertEqual(reply[0], "arr")
+        self.assertEqual(len(reply[1]), 2 * 227)
+
+    def test_zquery_reply_too_big_becomes_2big_error(self):
+        # 5 + 18 * 228 = 4109 bytes > MAX_MSG_SIZE
+        self.assertEqual(
+            self.zquery_reply_for(228), ("err", ERR_2BIG, b"response too large")
         )
 
 
