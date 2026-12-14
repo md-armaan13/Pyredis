@@ -1,7 +1,7 @@
 import select
 import socket
 
-from pyredis.networking import Conn, accept_new_connection, connection_io
+from pyredis.networking import Conn, accept_new_connection, connection_io, next_timeout_ms, process_timers
 
 
 def run_event_loop(server_socket: socket.socket):
@@ -16,7 +16,7 @@ def run_event_loop(server_socket: socket.socket):
 
     while True:
         # Polling for events
-        events = poller.poll(1000)  # Timeout in milliseconds
+        events = poller.poll(next_timeout_ms())
 
         for fd, event in events:
             # new connection
@@ -29,3 +29,5 @@ def run_event_loop(server_socket: socket.socket):
                 conn = connections[fd]
 
                 connection_io(conn, event, poller, connections)
+
+        process_timers(poller, connections)

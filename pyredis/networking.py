@@ -1,26 +1,58 @@
+import time
 import select
 import socket
 import struct
 
 from pyredis.commands import process_command
+from pyredis.dlist import DNode, DList
 from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE, _encode_err
 
 MAX_WBUF = 64 * 1024  # 64 KiB
+IDLE_TIMEOUT_MS = 5000
+
+idle_list = DList()
 
 STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
 
+def now_ms() -> int:
+    return int(time.monotonic() * 1000)
 
-class Conn:
+class Conn(DNode):
     def __init__(self, con_socket: socket.socket):
+        super().__init__()
         self.con_socket = con_socket
         self.fd = con_socket.fileno()
         self.state = STATE_READ
         self.rbuf = bytearray()
         self.wbuf = bytearray()
         self.wbuf_sent = 0
+        self.last_active_ms = now_ms()
 
+def next_timeout_ms() -> int:
+    """How long poll() may sleep before the oldest connection is due."""
+    conn = idle_list.front()
+    if conn is None:
+        return -1                                    # no connections: sleep until something happens
+    deadline = conn.last_active_ms + IDLE_TIMEOUT_MS
+    return max(0, deadline - now_ms())
+
+def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
+      poller.unregister(conn.fd)
+      conn.con_socket.close()
+      idle_list.detach(conn)
+      del connections[conn.fd]
+
+def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
+      now = now_ms()
+      while True:
+          conn = idle_list.front()
+          if conn is None:
+              break
+          if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
+              break
+          close_conn(conn, poller, connections)
 
 def fill_buffer(conn: Conn) -> bool:
 
@@ -56,6 +88,7 @@ def accept_new_connection(
         conn = Conn(con_socket)
 
         connections[conn.fd] = conn
+        idle_list.push_back(conn)
 
         # register the connection with the poller use the same fd of connection we save in dict
         poller.register(conn.fd, select.POLLIN)
@@ -156,6 +189,9 @@ def connection_io(
     # since event is a bit mask, and it can be combination of events, we need to check each event
     # so if POLLERR or POLLNVAL is set (alone or with other bits), treat it as an error
     # POLLHUP is not an error, it just means the client closed the connection
+    conn.last_active_ms = now_ms()
+    idle_list.detach(conn)
+    idle_list.push_back(conn)
 
     if event & (select.POLLERR | select.POLLNVAL):
         # Socket error or invalid fd, nothing more can be done with this connection
@@ -191,6 +227,4 @@ def connection_io(
     elif conn.state == STATE_WRITE:
         poller.modify(conn.fd, select.POLLOUT)
     elif conn.state == STATE_DELETE:
-        poller.unregister(conn.fd)
-        conn.con_socket.close()
-        del connections[conn.fd]
+        close_conn(conn, poller, connections)
