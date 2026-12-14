@@ -1,0 +1,208 @@
+"""Tests for idle connection timeouts: next_timeout_ms, process_timers, and the
+idle list kept by accept_new_connection and connection_io."""
+
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+import unittest
+
+from pyredis import networking
+from pyredis.dlist import DList
+from pyredis.networking import IDLE_TIMEOUT_MS, now_ms
+from tests.helpers import make_conn, quiet, read_reply, req
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class TimerTestCase(unittest.TestCase):
+    def setUp(self):
+        networking.idle_list = DList()  # the list is module-wide; start every test empty
+        self.poller = select.poll()
+        self.connections = {}
+        self.peers = []
+
+    def tearDown(self):
+        for conn in list(self.connections.values()):
+            conn.con_socket.close()
+        for peer in self.peers:
+            peer.close()
+
+    def add_conn(self, idle_ms: int):
+        """A connection that was last active idle_ms ago, added like accept does."""
+        conn, peer = make_conn()
+        conn.last_active_ms = now_ms() - idle_ms
+        self.poller.register(conn.fd, select.POLLIN)
+        self.connections[conn.fd] = conn
+        networking.idle_list.push_back(conn)
+        self.peers.append(peer)
+        return conn, peer
+
+    def assert_closed(self, conn):
+        self.assertEqual(conn.con_socket.fileno(), -1)
+        self.assertNotIn(conn, self.connections.values())
+        self.assertIs(conn.next, conn)  # detached from the idle list
+
+
+class TestNextTimeout(TimerTestCase):
+    def test_no_connections_waits_forever(self):
+        self.assertEqual(networking.next_timeout_ms(), -1)
+
+    def test_counts_down_to_the_deadline(self):
+        self.add_conn(idle_ms=1000)
+        timeout = networking.next_timeout_ms()
+        self.assertTrue(IDLE_TIMEOUT_MS - 1000 - 50 <= timeout <= IDLE_TIMEOUT_MS - 1000, timeout)
+
+    def test_overdue_is_zero_not_negative(self):
+        # A negative poll() timeout would mean "wait forever"
+        self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 500)
+        self.assertEqual(networking.next_timeout_ms(), 0)
+
+    def test_uses_the_oldest_connection(self):
+        self.add_conn(idle_ms=4000)
+        self.add_conn(idle_ms=0)
+        timeout = networking.next_timeout_ms()
+        self.assertTrue(IDLE_TIMEOUT_MS - 4000 - 50 <= timeout <= IDLE_TIMEOUT_MS - 4000, timeout)
+
+
+class TestProcessTimers(TimerTestCase):
+    def test_closes_only_overdue_connections(self):
+        old1, peer1 = self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 1000)
+        old2, _ = self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 10)
+        recent, _ = self.add_conn(idle_ms=1000)
+        fresh, _ = self.add_conn(idle_ms=0)
+
+        networking.process_timers(self.poller, self.connections)
+
+        self.assert_closed(old1)
+        self.assert_closed(old2)
+        self.assertEqual(set(self.connections.values()), {recent, fresh})
+        self.assertIs(networking.idle_list.front(), recent)
+        peer1.settimeout(1)
+        self.assertEqual(peer1.recv(10), b"")  # the client sees the connection close
+
+    def test_nothing_overdue_closes_nothing(self):
+        conns = [self.add_conn(idle_ms=ms)[0] for ms in (3000, 2000, 0)]
+        networking.process_timers(self.poller, self.connections)
+        self.assertEqual(list(self.connections.values()), conns)
+
+    def test_all_overdue_closes_all(self):
+        conns = [self.add_conn(idle_ms=IDLE_TIMEOUT_MS + ms)[0] for ms in (300, 200, 100)]
+        networking.process_timers(self.poller, self.connections)
+        for conn in conns:
+            self.assert_closed(conn)
+        self.assertTrue(networking.idle_list.is_empty())
+        self.assertEqual(networking.next_timeout_ms(), -1)
+
+    def test_stops_at_the_first_connection_that_is_not_due(self):
+        # The list is sorted by activity, so nothing behind a not-due front can be due.
+        # Break that order on purpose: the overdue one behind must be left alone.
+        self.add_conn(idle_ms=1000)
+        behind, _ = self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 1000)
+        networking.process_timers(self.poller, self.connections)
+        self.assertIn(behind, self.connections.values())
+
+
+class TestIdleListUpkeep(TimerTestCase):
+    def test_activity_moves_connection_to_the_back(self):
+        a, peer_a = self.add_conn(idle_ms=3000)
+        b, _ = self.add_conn(idle_ms=2000)
+        peer_a.sendall(req(b"get", b"k"))
+        quiet(networking.connection_io, a, select.POLLIN, self.poller, self.connections)
+        self.assertIs(networking.idle_list.front(), b)
+        self.assertGreaterEqual(a.last_active_ms, now_ms() - 50)
+        self.assertEqual(read_reply(peer_a), ("nil",))
+
+    def test_closed_connection_leaves_the_list(self):
+        a, peer_a = self.add_conn(idle_ms=0)
+        peer_a.close()
+        quiet(networking.connection_io, a, select.POLLIN, self.poller, self.connections)
+        self.assert_closed(a)
+        self.assertTrue(networking.idle_list.is_empty())
+
+    def test_accept_adds_new_connection_to_the_back(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(4)
+        server.setblocking(False)
+        try:
+            self.add_conn(idle_ms=100)
+            client = socket.create_connection(server.getsockname())
+            self.peers.append(client)
+            time.sleep(0.05)
+            networking.accept_new_connection(server, self.poller, self.connections)
+            newest = networking.idle_list.head.prev
+            self.assertIn(newest, self.connections.values())
+            self.assertEqual(newest.con_socket.getpeername(), client.getsockname())
+        finally:
+            server.close()
+
+
+class TestIdleTimeoutServer(unittest.TestCase):
+    """A real server with a short timeout, so the test doesn't wait 5 seconds."""
+
+    TIMEOUT_MS = 300
+
+    @classmethod
+    def setUpClass(cls):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        cls.port = s.getsockname()[1]
+        s.close()
+        code = (
+            "from pyredis import networking\n"
+            f"networking.IDLE_TIMEOUT_MS = {cls.TIMEOUT_MS}\n"
+            "from pyredis.server import run_server\n"
+            f"run_server(port={cls.port})\n"
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, "-c", code], cwd=ROOT,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", cls.port), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        cls.proc.kill()
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=5)
+
+    def client(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def test_idle_client_is_closed(self):
+        s = self.client()
+        start = time.time()
+        self.assertEqual(s.recv(10), b"")
+        self.assertLess(time.time() - start, 2)
+
+    def test_active_client_stays_open(self):
+        # Talk every half-timeout for 4 timeouts in total
+        s = self.client()
+        for i in range(8):
+            s.sendall(req(b"set", b"timer-k", b"%d" % i))
+            self.assertEqual(read_reply(s), ("str", b"OK"))
+            time.sleep(self.TIMEOUT_MS / 2000)
+        s.sendall(req(b"get", b"timer-k"))
+        self.assertEqual(read_reply(s), ("str", b"7"))
+
+    def test_many_idle_clients_are_all_closed(self):
+        clients = [self.client() for _ in range(30)]
+        for s in clients:
+            self.assertEqual(s.recv(10), b"")
+        self.assertIsNone(self.proc.poll())  # server still running
+
+
+if __name__ == "__main__":
+    unittest.main()

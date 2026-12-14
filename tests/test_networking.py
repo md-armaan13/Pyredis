@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from pyredis import db, networking
+from pyredis.dlist import DList
 from pyredis.networking import STATE_READ, STATE_WRITE, STATE_DELETE
 from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE
 from pyredis.zset import ZSet
@@ -324,6 +325,7 @@ class TestFlushBuffer(unittest.TestCase):
 class TestConnectionIO(unittest.TestCase):
     def setUp(self):
         db.g_map.clear()
+        networking.idle_list = DList()  # connection_io adds conns to the module-wide list
         self.conn, self.peer = make_conn()
         self.poller = select.poll()
         self.poller.register(self.conn.fd, select.POLLIN)
