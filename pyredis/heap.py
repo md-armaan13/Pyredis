@@ -1,0 +1,61 @@
+class HeapItem:
+    """An item in a heap."""
+
+    def __init__(self, value):
+        self.value = value
+        self.ref = None
+
+
+def heap_parent(index: int) -> int:
+    return (index - 1) // 2
+
+
+def heap_left_child(index: int) -> int:
+    return 2 * index + 1
+
+
+def heap_right_child(index: int) -> int:
+    return 2 * index + 2
+
+def heap_up(heap: list[HeapItem], index: int) -> None:
+    item = heap[index]
+    while index > 0:
+        parent_index = heap_parent(index)
+        parent = heap[parent_index]
+        if item.value < parent.value:
+            heap[index] = parent
+            parent.ref.heap_idx = index
+            index = parent_index
+        else:
+            break
+    heap[index] = item
+    item.ref.heap_idx = index
+
+def heap_down(heap: list[HeapItem], index: int) -> None:
+    item = heap[index]
+    while heap_left_child(index) < len(heap):
+        minindex = index
+        left_index = heap_left_child(index)
+        right_index = heap_right_child(index)
+        left = heap[left_index]
+        min_item = item
+        if left.value < item.value :
+            minindex = left_index
+            min_item = left
+        if right_index < len(heap) and heap[right_index].value < min_item.value:
+            minindex = right_index
+        if minindex == index:
+            break
+        heap[index] = heap[minindex]
+        heap[minindex].ref.heap_idx = index
+        index = minindex
+
+    heap[index] = item
+    item.ref.heap_idx = index
+
+def heap_update(heap: list[HeapItem], index: int) -> None:
+
+    if(index > 0 and heap[index].value < heap[heap_parent(index)].value):
+        heap_up(heap, index)
+    else:
+        heap_down(heap, index)

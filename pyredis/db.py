@@ -9,7 +9,7 @@ K_MAX_LOAD_FACTOR = 8  # grow when there are 8 nodes per bucket on average
 class HNode:
     """One key/value pair, and a link to the next node in the same bucket."""
 
-    def __init__(self, key: bytes, val: bytes, hcode: int):
+    def __init__(self, key: bytes, val: bytes | ZSet, hcode: int):
         """hcode is the key's hash, saved so the node is never hashed again."""
         self.key = key
         self.val = val
