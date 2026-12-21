@@ -1,4 +1,3 @@
-import time
 import select
 import socket
 import struct
@@ -6,6 +5,7 @@ import struct
 from pyredis.commands import process_command
 from pyredis.dlist import DNode, DList
 from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE, _encode_err
+from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
 IDLE_TIMEOUT_MS = 5000
@@ -15,9 +15,6 @@ idle_list = DList()
 STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
-
-def now_ms() -> int:
-    return int(time.monotonic() * 1000)
 
 class Conn(DNode):
     def __init__(self, con_socket: socket.socket):

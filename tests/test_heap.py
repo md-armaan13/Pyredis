@@ -5,7 +5,9 @@ import unittest
 
 from pyredis.heap import (
     HeapItem,
+    heap_delete,
     heap_down,
+    heap_insert,
     heap_left_child,
     heap_parent,
     heap_right_child,
@@ -29,19 +31,16 @@ def make_heap(vals: list[int]) -> list[HeapItem]:
     """Wrap vals in items exactly as given (no reordering), each with an owner."""
     heap = []
     for i, v in enumerate(vals):
-        item = HeapItem(v)
-        item.ref = Owner()
+        item = HeapItem(v, Owner())
         item.ref.heap_idx = i
         heap.append(item)
     return heap
 
 
 def push(heap: list[HeapItem], value: int, owner: Owner | None = None) -> HeapItem:
-    """Insert like the book: append as a leaf, then let heap_up place it."""
-    item = HeapItem(value)
-    item.ref = owner if owner is not None else Owner()
-    heap.append(item)
-    heap_up(heap, len(heap) - 1)
+    """Insert through heap_insert: append as a leaf, then let it rise."""
+    item = HeapItem(value, owner if owner is not None else Owner())
+    heap_insert(heap, item)
     return item
 
 
@@ -56,12 +55,9 @@ def pop_min(heap: list[HeapItem]) -> HeapItem:
 
 
 def delete_at(heap: list[HeapItem], index: int) -> HeapItem:
-    """Delete like the book: move the last item into index, shrink, then fix index."""
+    """Delete through heap_delete and hand back the item that was removed."""
     removed = heap[index]
-    last = heap.pop()
-    if index < len(heap):
-        heap[index] = last
-        heap_update(heap, index)
+    heap_delete(heap, index)
     return removed
 
 
@@ -223,8 +219,7 @@ class TestHeapDown(unittest.TestCase):
 class TestHeapUpdate(unittest.TestCase):
     def test_insert_rises_like_heap_up(self):
         heap = make_heap([1, 5, 3, 9, 6, 4, 8])
-        item = HeapItem(2)
-        item.ref = Owner()
+        item = HeapItem(2, Owner())
         heap.append(item)
         heap_update(heap, 7)
         self.assertEqual(values(heap), [1, 2, 3, 5, 6, 4, 8, 9])
@@ -301,8 +296,7 @@ class TestHeapUpdate(unittest.TestCase):
                 op = rng.random()
                 if op < 0.4 or not live:
                     owner = Owner()
-                    item = HeapItem(rng.randint(0, 50))
-                    item.ref = owner
+                    item = HeapItem(rng.randint(0, 50), owner)
                     heap.append(item)
                     heap_update(heap, len(heap) - 1)
                     live.append(owner)

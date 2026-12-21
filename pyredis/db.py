@@ -1,5 +1,7 @@
 from typing import Optional
 
+from pyredis.heap import HeapItem, heap_delete, heap_insert, heap_update
+from pyredis.utils import now_ms
 from pyredis.zset import ZSet
 
 K_RESIZING_WORK = 128  # move at most 128 nodes per command
@@ -15,6 +17,7 @@ class HNode:
         self.val = val
         self.next: Optional[HNode] = None
         self.hcode = hcode
+        self.heap_idx: Optional[int] = None
 
 
 class HTable:
@@ -163,11 +166,15 @@ class HMap:
                 return (self.ht2, prev, node)
         return (None, None, None)
 
+    def _get_hnode(self, key: bytes) -> Optional[HNode]:
+        """Find a key and return its HNode, or None if the key is missing."""
+        self._help_resizing()
+        _, _, node = self._find(key, self.fnv1a_hash(key))
+        return node
+
     def lookup(self, key: bytes) -> Optional[bytes] | ZSet | None:
         """Find a key and return its value, or None if the key is missing."""
-        self._help_resizing()
-        hcode = self.fnv1a_hash(key)
-        _, _, node = self._find(key, hcode)
+        node = self._get_hnode(key)
         if node is None:
             return None
         return node.val
@@ -191,15 +198,15 @@ class HMap:
 
         self._help_resizing()
 
-    def delete(self, key: bytes) -> bool:
-        """Delete a key and return True if the key existed, or False if the key was missing."""
+    def delete(self, key: bytes) -> HNode | None:
+        """Delete a key and return its HNode, or None if the key is missing."""
         self._help_resizing()
         hcode = self.fnv1a_hash(key)
         table, prev, node = self._find(key, hcode)
         if node is None:
-            return False
+            return None
         table._detach(prev, node)
-        return True
+        return node
 
     def size(self) -> int:
         """Return the number of keys in the database."""
@@ -227,6 +234,24 @@ class HMap:
 # The keyspace. Commands only go through the functions below, so swapping
 # the storage only changes this file
 g_map = HMap()
+g_heap: list[HeapItem] = []
+
+def entry_set_ttl(node: HNode, ttl_ms: int) -> None:
+    if ttl_ms < 0 and node.heap_idx is not None:
+        index = node.heap_idx
+        heap_delete(g_heap, index)
+        node.heap_idx = None
+
+    elif ttl_ms >= 0:
+        if node.heap_idx is None:
+            deadline = now_ms() + ttl_ms
+            heap_insert(g_heap, HeapItem(deadline, node))
+
+        else:
+            index = node.heap_idx
+            heap_node = g_heap[index]
+            heap_node.value = now_ms() + ttl_ms
+            heap_update(g_heap, index)
 
 
 def db_get(key: bytes) -> Optional[bytes]:
@@ -238,9 +263,17 @@ def db_set(key: bytes, value: bytes) -> None:
 
 
 def db_del(key: bytes) -> bool:
-    # True if the key existed
-    return g_map.delete(key)
+
+    deleted = g_map.delete(key)
+    if deleted is not None:
+        entry_set_ttl(deleted, -1)
+        return True
+    return False
 
 
 def db_keys() -> list[bytes]:
     return g_map.keys()
+
+
+def db_lookup_node(key: bytes) -> Optional[HNode]:
+    return g_map._get_hnode(key)

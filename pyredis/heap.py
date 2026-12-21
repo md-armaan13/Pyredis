@@ -1,9 +1,9 @@
 class HeapItem:
     """An item in a heap."""
 
-    def __init__(self, value):
+    def __init__(self, value, ref):
         self.value = value
-        self.ref = None
+        self.ref = ref
 
 
 def heap_parent(index: int) -> int:
@@ -59,3 +59,13 @@ def heap_update(heap: list[HeapItem], index: int) -> None:
         heap_up(heap, index)
     else:
         heap_down(heap, index)
+
+def heap_insert(heap: list[HeapItem], item: HeapItem) -> None:
+    heap.append(item)
+    heap_up(heap, len(heap) - 1)
+
+def heap_delete(heap: list[HeapItem], index: int) -> None:
+    heap[index] = heap[-1]
+    heap.pop()
+    if index < len(heap):
+        heap_update(heap, index)

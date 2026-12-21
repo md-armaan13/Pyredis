@@ -11,7 +11,8 @@ import unittest
 
 from pyredis import networking
 from pyredis.dlist import DList
-from pyredis.networking import IDLE_TIMEOUT_MS, now_ms
+from pyredis.networking import IDLE_TIMEOUT_MS
+from pyredis.utils import now_ms
 from tests.helpers import make_conn, quiet, read_reply, req
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
