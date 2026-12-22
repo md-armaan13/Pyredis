@@ -221,6 +221,26 @@ class TestEntrySetTTL(TTLTestCase):
                     self.assertIsNone(n.heap_idx)
 
 
+class TestNextDeadline(TTLTestCase):
+    def test_no_ttls_is_none(self):
+        make_key(b"a")
+        self.assertIsNone(db.db_next_deadline())
+
+    def test_is_the_soonest_deadline(self):
+        for key, ttl in ((b"a", 900), (b"b", 200), (b"c", 500)):
+            db.entry_set_ttl(make_key(key), ttl)
+        self.assertEqual(db.db_next_deadline(), NOW + 200)
+
+    def test_follows_changes_and_removals(self):
+        a, b = make_key(b"a"), make_key(b"b")
+        db.entry_set_ttl(a, 100)
+        db.entry_set_ttl(b, 300)
+        db.entry_set_ttl(a, -1)
+        self.assertEqual(db.db_next_deadline(), NOW + 300)
+        db.entry_set_ttl(b, 50)
+        self.assertEqual(db.db_next_deadline(), NOW + 50)
+
+
 class TestDeleteRemovesTimer(TTLTestCase):
     """db_del must take a key's timer with it (lesson 13.7c)."""
 

@@ -253,6 +253,12 @@ def entry_set_ttl(node: HNode, ttl_ms: int) -> None:
             heap_node.value = now_ms() + ttl_ms
             heap_update(g_heap, index)
 
+def db_next_deadline() -> int | None:
+    """Return the next deadline, or None if there are no entries with a deadline."""
+    if len(g_heap) == 0:
+        return None
+    return g_heap[0].value
+
 
 def db_get(key: bytes) -> Optional[bytes]:
     return g_map.lookup(key)

@@ -1,5 +1,5 @@
-"""Tests for idle connection timeouts: next_timeout_ms, process_timers, and the
-idle list kept by accept_new_connection and connection_io."""
+"""Tests for timers: idle connection timeouts and TTL deadlines in next_timeout_ms,
+process_timers, and the idle list kept by accept_new_connection and connection_io."""
 
 import os
 import select
@@ -9,7 +9,7 @@ import sys
 import time
 import unittest
 
-from pyredis import networking
+from pyredis import db, networking
 from pyredis.dlist import DList
 from pyredis.networking import IDLE_TIMEOUT_MS
 from pyredis.utils import now_ms
@@ -21,6 +21,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class TimerTestCase(unittest.TestCase):
     def setUp(self):
         networking.idle_list = DList()  # the list is module-wide; start every test empty
+        db.g_map.clear()  # so are the keyspace and its TTL heap
+        db.g_heap.clear()
         self.poller = select.poll()
         self.connections = {}
         self.peers = []
@@ -40,6 +42,13 @@ class TimerTestCase(unittest.TestCase):
         networking.idle_list.push_back(conn)
         self.peers.append(peer)
         return conn, peer
+
+    def add_ttl(self, key: bytes, ttl_ms: int):
+        """A key whose TTL timer is due ttl_ms from now."""
+        db.db_set(key, b"v")
+        node = db.db_lookup_node(key)
+        db.entry_set_ttl(node, ttl_ms)
+        return node
 
     def assert_closed(self, conn):
         self.assertEqual(conn.con_socket.fileno(), -1)
@@ -66,6 +75,51 @@ class TestNextTimeout(TimerTestCase):
         self.add_conn(idle_ms=0)
         timeout = networking.next_timeout_ms()
         self.assertTrue(IDLE_TIMEOUT_MS - 4000 - 50 <= timeout <= IDLE_TIMEOUT_MS - 4000, timeout)
+
+
+class TestNextTimeoutWithTTL(TimerTestCase):
+    """next_timeout_ms must wake up for whichever comes first: an idle connection or a TTL."""
+
+    def assert_about(self, expected_ms: int):
+        timeout = networking.next_timeout_ms()
+        self.assertTrue(expected_ms - 50 <= timeout <= expected_ms, timeout)
+
+    def test_ttl_only_no_connections(self):
+        # Before lesson 13.8a this returned -1 and the key never expired
+        self.add_ttl(b"a", 3000)
+        self.assert_about(3000)
+
+    def test_ttl_sooner_than_idle(self):
+        self.add_conn(idle_ms=0)  # due in 5000
+        self.add_ttl(b"a", 2000)
+        self.assert_about(2000)
+
+    def test_idle_sooner_than_ttl(self):
+        self.add_conn(idle_ms=1000)  # due in 4000
+        self.add_ttl(b"a", 60_000)
+        self.assert_about(IDLE_TIMEOUT_MS - 1000)
+
+    def test_uses_the_soonest_ttl(self):
+        self.add_ttl(b"a", 9000)
+        self.add_ttl(b"b", 1500)
+        self.add_ttl(b"c", 4000)
+        self.assert_about(1500)
+
+    def test_overdue_ttl_is_zero(self):
+        node = self.add_ttl(b"a", 60_000)
+        db.g_heap[node.heap_idx].value = now_ms() - 100
+        self.add_conn(idle_ms=0)
+        self.assertEqual(networking.next_timeout_ms(), 0)
+
+    def test_overdue_idle_with_a_later_ttl_is_zero(self):
+        self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 500)
+        self.add_ttl(b"a", 60_000)
+        self.assertEqual(networking.next_timeout_ms(), 0)
+
+    def test_removed_ttl_no_longer_counts(self):
+        node = self.add_ttl(b"a", 1000)
+        db.entry_set_ttl(node, -1)
+        self.assertEqual(networking.next_timeout_ms(), -1)
 
 
 class TestProcessTimers(TimerTestCase):

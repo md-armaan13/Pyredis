@@ -3,6 +3,7 @@ import socket
 import struct
 
 from pyredis.commands import process_command
+from pyredis.db import db_next_deadline
 from pyredis.dlist import DNode, DList
 from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE, _encode_err
 from pyredis.utils import now_ms
@@ -28,12 +29,18 @@ class Conn(DNode):
         self.last_active_ms = now_ms()
 
 def next_timeout_ms() -> int:
-    """How long poll() may sleep before the oldest connection is due."""
+    """Return the number of milliseconds to sleep until the next event."""
     conn = idle_list.front()
+    ttl_deadline = db_next_deadline()
+    if conn is None and ttl_deadline is None:
+        return -1                    # no connections: sleep until something happens
     if conn is None:
-        return -1                                    # no connections: sleep until something happens
-    deadline = conn.last_active_ms + IDLE_TIMEOUT_MS
-    return max(0, deadline - now_ms())
+        return max(0, ttl_deadline - now_ms())
+    elif ttl_deadline is None:
+        return max(0, conn.last_active_ms + IDLE_TIMEOUT_MS - now_ms())
+    else:
+        conn_deadline = conn.last_active_ms + IDLE_TIMEOUT_MS
+        return min(max(0, conn_deadline - now_ms()), max(0, ttl_deadline - now_ms()))
 
 def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
       poller.unregister(conn.fd)
