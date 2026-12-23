@@ -219,3 +219,71 @@ class TestServerIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTTLServer(unittest.TestCase):
+    """TTLs end to end (lessons 13.8-13.9). Its own server, so a crash here can't
+    take the other integration tests down with it."""
+
+    def setUp(self):
+        self.port = free_port()
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", f"from pyredis.server import run_server; run_server(port={self.port})"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.stop_server)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("server did not start")
+
+    def stop_server(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc.wait(timeout=5)
+        self.proc.stderr.close()
+
+    def client(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def call(self, s, *args) -> tuple:
+        s.sendall(req(*args))
+        return read_reply(s)
+
+    def assert_server_alive(self):
+        time.sleep(0.2)
+        if self.proc.poll() is not None:
+            self.fail("server process died: " + self.proc.stderr.read().decode().strip().splitlines()[-1])
+
+    def test_key_expires_on_its_own(self):
+        c = self.client()
+        self.assertEqual(self.call(c, b"set", b"k", b"v"), OK)
+        self.assertEqual(self.call(c, b"pexpire", b"k", b"100"), ("int", 1))
+        self.assertEqual(self.call(c, b"get", b"k"), ("str", b"v"))
+        time.sleep(0.3)
+        self.assertEqual(self.call(c, b"get", b"k"), NIL)
+
+    def test_key_expires_with_no_client_connected(self):
+        # The 13.8a case: with no connections, poll() must still wake up for the TTL
+        c = self.client()
+        self.call(c, b"set", b"k", b"v")
+        self.call(c, b"pexpire", b"k", b"100")
+        c.close()
+        time.sleep(0.3)
+        self.assertEqual(self.call(self.client(), b"get", b"k"), NIL)
+
+    def test_long_ttl_does_not_crash_the_server(self):
+        c = self.client()
+        self.call(c, b"set", b"k", b"v")
+        self.assertEqual(self.call(c, b"pexpire", b"k", b"3000000000"), ("int", 1))
+        c.close()  # now the 34.7-day TTL is the only timer, so it decides poll()'s timeout
+        self.assert_server_alive()
+        self.assertEqual(self.call(self.client(), b"get", b"k"), ("str", b"v"))

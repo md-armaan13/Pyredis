@@ -10,6 +10,8 @@ from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
 IDLE_TIMEOUT_MS = 5000
+MAX_POLL_TIMEOUT_MS = (1 << 31) - 1
+
 idle_list = DList()
 
 STATE_READ = 0
@@ -31,15 +33,18 @@ def next_timeout_ms() -> int:
     """Return the number of milliseconds to sleep until the next event."""
     conn = idle_list.front()
     ttl_deadline = db_next_deadline()
+    now = now_ms()
+    timeout = -1
     if conn is None and ttl_deadline is None:
-        return -1                    # no connections: sleep until something happens
+        return timeout                  # no connections: sleep until something happens
     if conn is None:
-        return max(0, ttl_deadline - now_ms())
+        timeout = max(0, ttl_deadline - now)
     elif ttl_deadline is None:
-        return max(0, conn.last_active_ms + IDLE_TIMEOUT_MS - now_ms())
+        timeout = max(0, conn.last_active_ms + IDLE_TIMEOUT_MS - now)
     else:
         conn_deadline = conn.last_active_ms + IDLE_TIMEOUT_MS
-        return min(max(0, conn_deadline - now_ms()), max(0, ttl_deadline - now_ms()))
+        timeout = min(max(0, conn_deadline - now), max(0, ttl_deadline - now))
+    return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
     poller.unregister(conn.fd)

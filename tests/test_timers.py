@@ -118,6 +118,14 @@ class TestNextTimeoutWithTTL(TimerTestCase):
         self.add_ttl(b"a", 60_000)
         self.assertEqual(networking.next_timeout_ms(), 0)
 
+    def test_long_ttl_fits_in_a_poll_timeout(self):
+        # poll() takes a C int of milliseconds: anything above 2**31 - 1 (~24.8 days)
+        # raises OverflowError and kills the event loop
+        self.add_ttl(b"a", 3_000_000_000)  # ~34.7 days, a legitimate TTL
+        timeout = networking.next_timeout_ms()
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 2**31 - 1)
+
     def test_removed_ttl_no_longer_counts(self):
         node = self.add_ttl(b"a", 1000)
         db.entry_set_ttl(node, -1)

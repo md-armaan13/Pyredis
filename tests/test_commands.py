@@ -1,6 +1,7 @@
 """Unit tests for pyredis/commands.py: GET/SET/DEL against the keyspace."""
 
 import unittest
+from unittest import mock
 
 from pyredis import commands, db
 from pyredis.protocol import ERR_ARG, ERR_TYPE
@@ -315,3 +316,83 @@ class TestSortedSetCommands(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExpireCommands(unittest.TestCase):
+    """PEXPIRE key ms (lesson 13.9)."""
+
+    NOW = 1_000_000
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        patcher = mock.patch("pyredis.db.now_ms", return_value=self.NOW)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cmd(self, *args):
+        out = bytearray()
+        quiet(commands.process_command, req_payload(*args), out)
+        return decode(out)
+
+    def deadline(self, key: bytes):
+        node = db.db_lookup_node(key)
+        return None if node.heap_idx is None else db.g_heap[node.heap_idx].value
+
+    def test_missing_key_replies_0(self):
+        self.assertEqual(self.run_cmd(b"pexpire", b"nope", b"100"), ("int", 0))
+        self.assertEqual(db.g_heap, [])
+        self.assertIsNone(db.db_lookup_node(b"nope"))  # PEXPIRE never creates a key
+
+    def test_sets_a_ttl(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.assertEqual(self.run_cmd(b"pexpire", b"k", b"1500"), ("int", 1))
+        self.assertEqual(self.deadline(b"k"), self.NOW + 1500)
+
+    def test_changes_an_existing_ttl(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"1500")
+        self.assertEqual(self.run_cmd(b"pexpire", b"k", b"90"), ("int", 1))
+        self.assertEqual(self.deadline(b"k"), self.NOW + 90)
+        self.assertEqual(len(db.g_heap), 1)
+
+    def test_negative_removes_the_ttl(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"1500")
+        self.assertEqual(self.run_cmd(b"pexpire", b"k", b"-1"), ("int", 1))
+        self.assertIsNone(self.deadline(b"k"))
+        self.assertEqual(db.g_heap, [])
+        self.assertEqual(self.run_cmd(b"get", b"k"), ("str", b"v"))  # the key itself stays
+
+    def test_zero_is_due_now(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.assertEqual(self.run_cmd(b"pexpire", b"k", b"0"), ("int", 1))
+        self.assertEqual(self.deadline(b"k"), self.NOW)
+
+    def test_works_on_a_sorted_set_key(self):
+        self.run_cmd(b"zadd", b"z", b"1", b"m")
+        self.assertEqual(self.run_cmd(b"pexpire", b"z", b"700"), ("int", 1))
+        self.assertEqual(self.deadline(b"z"), self.NOW + 700)
+
+    def test_not_an_integer(self):
+        self.run_cmd(b"set", b"k", b"v")
+        for text in (b"abc", b"1.5", b"", b"0x10"):
+            with self.subTest(ttl=text):
+                reply = self.run_cmd(b"pexpire", b"k", text)
+                self.assertEqual(reply[:2], ("err", ERR_ARG))
+        self.assertIsNone(self.deadline(b"k"))
+
+    def test_int64_range(self):
+        # Python ints never overflow, but replies are packed as int64 ("<q") and
+        # the book's str2int only accepts int64, so values outside it are errors
+        self.run_cmd(b"set", b"k", b"v")
+        for text in (b"9223372036854775808", b"-9223372036854775809", b"99999999999999999999"):
+            with self.subTest(ttl=text):
+                reply = self.run_cmd(b"pexpire", b"k", text)
+                self.assertEqual(reply[:2], ("err", ERR_ARG))
+        self.assertIsNone(self.deadline(b"k"))
+        self.assertEqual(self.run_cmd(b"pexpire", b"k", b"9223372036854775807"), ("int", 1))
+
+    def test_wrong_number_of_arguments(self):
+        self.assertEqual(self.run_cmd(b"pexpire", b"k"), UNKNOWN)
+        self.assertEqual(self.run_cmd(b"pexpire", b"k", b"1", b"2"), UNKNOWN)

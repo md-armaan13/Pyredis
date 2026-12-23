@@ -1,6 +1,6 @@
 import math
 
-from pyredis.db import db_del, db_get, db_keys, db_set
+from pyredis.db import db_del, db_get, db_keys, db_lookup_node, db_set, entry_set_ttl
 from pyredis.protocol import (
     ERR_ARG,
     ERR_TYPE,
@@ -15,6 +15,8 @@ from pyredis.protocol import (
 )
 from pyredis.zset import ZSet
 
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
 
 def _get(cmd: list[bytes], data: bytearray) -> None:
     value = db_get(cmd[1])
@@ -125,7 +127,24 @@ def _zquery(cmd: list[bytes], data: bytearray) -> None:
         _encode_str(data, node.name)
         _encode_dbl(data, node.score)
 
+def _pexpire(cmd: list[bytes], data: bytearray) -> None:
+    key, ttl_ms = cmd[1], cmd[2]
+    try:
+        ttl_ms = int(ttl_ms)
+        if ttl_ms < INT64_MIN or ttl_ms > INT64_MAX:
+            _encode_err(data, ERR_ARG, "ttl_ms out of range")
+            return
+    except ValueError:
+        _encode_err(data, ERR_ARG, "expect int")
+        return
 
+    node = db_lookup_node(key)
+    if node is None:
+        _encode_int(data, 0)
+        return
+
+    entry_set_ttl(node, ttl_ms)
+    _encode_int(data, 1)
 
 def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
@@ -152,5 +171,7 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
         _zrem(cmd, data)
     elif len(cmd) == 6 and cmd_name == b"zquery":
         _zquery(cmd, data)
+    elif len(cmd) == 3 and cmd_name == b"pexpire":
+        _pexpire(cmd, data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")
