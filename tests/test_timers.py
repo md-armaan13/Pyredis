@@ -8,9 +8,11 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from pyredis import db, networking
 from pyredis.dlist import DList
+from pyredis.heap import heap_parent, heap_update
 from pyredis.networking import IDLE_TIMEOUT_MS
 from pyredis.utils import now_ms
 from tests.helpers import make_conn, quiet, read_reply, req
@@ -158,6 +160,99 @@ class TestProcessTimers(TimerTestCase):
         behind, _ = self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 1000)
         networking.process_timers(self.poller, self.connections)
         self.assertIn(behind, self.connections.values())
+
+
+class TestProcessTimersTTL(TimerTestCase):
+    """process_timers must expire keys whose deadline has passed (lesson 13.8b)."""
+
+    LIMIT = 2000  # the book's k_max_works: at most this many keys per call
+
+    def expire_now(self, key: bytes):
+        """A key whose deadline is already here."""
+        return self.add_ttl(key, 0)
+
+    def run_timers(self):
+        networking.process_timers(self.poller, self.connections)
+
+    def assert_heap_ok(self):
+        heap = db.g_heap
+        for i in range(1, len(heap)):
+            self.assertLessEqual(heap[heap_parent(i)].value, heap[i].value)
+        for i, item in enumerate(heap):
+            self.assertEqual(item.ref.heap_idx, i)
+            self.assertIs(db.db_lookup_node(item.ref.key), item.ref, "a timer outlived its key")
+
+    def test_nothing_due_removes_nothing(self):
+        self.add_ttl(b"a", 60_000)
+        self.add_ttl(b"b", 30_000)
+        self.run_timers()
+        self.assertIsNotNone(db.db_lookup_node(b"a"))
+        self.assertIsNotNone(db.db_lookup_node(b"b"))
+        self.assertEqual(len(db.g_heap), 2)
+
+    def test_due_keys_expire_and_others_stay(self):
+        self.expire_now(b"old")
+        self.add_ttl(b"new", 60_000)
+        self.run_timers()
+        self.assertIsNone(db.db_get(b"old"))  # reads as missing
+        self.assertEqual(db.db_get(b"new"), b"v")
+        self.assertEqual([item.ref.key for item in db.g_heap], [b"new"])
+
+    def test_keys_without_a_ttl_are_never_expired(self):
+        db.db_set(b"plain", b"v")
+        self.expire_now(b"a")
+        self.run_timers()
+        self.assertEqual(db.db_get(b"plain"), b"v")
+
+    def test_deadline_equal_to_now_is_due(self):
+        # The 13.8a boundary: next_timeout_ms returns 0 when deadline <= now,
+        # so process_timers must treat deadline == now as due, or the loop spins.
+        # The frozen clock is 10 s behind the real one, so code that reads the real
+        # clock instead of process_timers' `now` expires "later" too, every time
+        frozen = now_ms() - 10_000
+        due = self.add_ttl(b"due", 60_000)
+        later = self.add_ttl(b"later", 60_000)
+        db.g_heap[due.heap_idx].value = frozen
+        db.g_heap[later.heap_idx].value = frozen + 1
+        with mock.patch("pyredis.networking.now_ms", return_value=frozen):
+            self.run_timers()
+        self.assertIsNone(db.db_lookup_node(b"due"))
+        self.assertIsNotNone(db.db_lookup_node(b"later"))
+
+    def test_removes_at_most_the_limit_per_call(self):
+        for i in range(self.LIMIT + 500):
+            self.expire_now(b"k%d" % i)
+        self.run_timers()
+        self.assertEqual(len(db.g_heap), 500)
+        self.assertEqual(db.g_map.size(), 500)
+        self.assert_heap_ok()
+        self.assertEqual(networking.next_timeout_ms(), 0)  # backlog left: don't sleep
+        self.run_timers()
+        self.assertEqual(db.g_heap, [])
+        self.assertEqual(db.g_map.size(), 0)
+
+    def test_no_backlog_means_the_loop_can_sleep_again(self):
+        # Before 13.8b an overdue root was never removed, so this was 0 forever (busy-spin)
+        self.expire_now(b"a")
+        self.run_timers()
+        self.assertEqual(networking.next_timeout_ms(), -1)
+
+    def test_idle_connections_and_ttls_in_one_call(self):
+        conn, _ = self.add_conn(idle_ms=IDLE_TIMEOUT_MS + 500)
+        self.expire_now(b"a")
+        self.run_timers()
+        self.assert_closed(conn)
+        self.assertIsNone(db.db_lookup_node(b"a"))
+
+    def test_mixed_deadlines_leave_a_consistent_heap(self):
+        for i in range(200):
+            node = self.add_ttl(b"k%d" % i, 60_000)
+            if i % 3 == 0:
+                db.g_heap[node.heap_idx].value = now_ms() - i
+                heap_update(db.g_heap, node.heap_idx)
+        self.run_timers()
+        self.assertEqual(len(db.g_heap), 200 - 67)
+        self.assert_heap_ok()
 
 
 class TestIdleListUpkeep(TimerTestCase):

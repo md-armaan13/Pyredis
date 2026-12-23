@@ -3,14 +3,13 @@ import socket
 import struct
 
 from pyredis.commands import process_command
-from pyredis.db import db_next_deadline
+from pyredis.db import db_next_deadline, process_key_deletion
 from pyredis.dlist import DNode, DList
 from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE, _encode_err
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
 IDLE_TIMEOUT_MS = 5000
-
 idle_list = DList()
 
 STATE_READ = 0
@@ -43,20 +42,22 @@ def next_timeout_ms() -> int:
         return min(max(0, conn_deadline - now_ms()), max(0, ttl_deadline - now_ms()))
 
 def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
-      poller.unregister(conn.fd)
-      conn.con_socket.close()
-      idle_list.detach(conn)
-      del connections[conn.fd]
+    poller.unregister(conn.fd)
+    conn.con_socket.close()
+    idle_list.detach(conn)
+    del connections[conn.fd]
 
 def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
-      now = now_ms()
-      while True:
-          conn = idle_list.front()
-          if conn is None:
-              break
-          if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
-              break
-          close_conn(conn, poller, connections)
+    now  = now_ms()
+    while True:
+        conn = idle_list.front()
+        if conn is None:
+            break
+        if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
+            break
+        close_conn(conn, poller, connections)
+
+    process_key_deletion(now)
 
 def fill_buffer(conn: Conn) -> bool:
 

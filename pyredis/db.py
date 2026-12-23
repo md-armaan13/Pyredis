@@ -6,7 +6,7 @@ from pyredis.zset import ZSet
 
 K_RESIZING_WORK = 128  # move at most 128 nodes per command
 K_MAX_LOAD_FACTOR = 8  # grow when there are 8 nodes per bucket on average
-
+K_MAX_EXPIRE_WORK = 2000
 
 class HNode:
     """One key/value pair, and a link to the next node in the same bucket."""
@@ -235,6 +235,25 @@ class HMap:
 # the storage only changes this file
 g_map = HMap()
 g_heap: list[HeapItem] = []
+
+def get_front_node() -> HeapItem | None:
+    if len(g_heap) > 0:
+        return g_heap[0].ref
+    else:
+        return None
+
+def process_key_deletion(now : int) -> None:
+    """Delete all expired keys."""
+    nworks = 0
+    while(len(g_heap) > 0 and g_heap[0].value <= now):
+        node = get_front_node()
+        if node is None:
+
+            break
+        db_del(node.key)
+        nworks += 1
+        if nworks >= K_MAX_EXPIRE_WORK:
+            break
 
 def entry_set_ttl(node: HNode, ttl_ms: int) -> None:
     if ttl_ms < 0 and node.heap_idx is not None:
