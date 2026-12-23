@@ -1,6 +1,6 @@
 import math
 
-from pyredis.db import db_del, db_get, db_keys, db_lookup_node, db_set, entry_set_ttl
+from pyredis.db import db_del, db_get, db_keys, db_lookup_node, db_set, entry_set_ttl, get_ttl
 from pyredis.protocol import (
     ERR_ARG,
     ERR_TYPE,
@@ -146,6 +146,19 @@ def _pexpire(cmd: list[bytes], data: bytearray) -> None:
     entry_set_ttl(node, ttl_ms)
     _encode_int(data, 1)
 
+def _pttl(cmd: list[bytes], data: bytearray) -> None:
+    key = cmd[1]
+    node = db_lookup_node(key)
+    if node is None:
+        _encode_int(data, -2)
+        return
+    heap_idx = node.heap_idx
+    if heap_idx is None:
+        _encode_int(data, -1)
+        return
+    ttl_ms = get_ttl(heap_idx)
+    _encode_int(data, ttl_ms)
+
 def process_command(req_payload: bytes, data: bytearray) -> None:
     cmd = parse_req(req_payload)
 
@@ -173,5 +186,7 @@ def process_command(req_payload: bytes, data: bytearray) -> None:
         _zquery(cmd, data)
     elif len(cmd) == 3 and cmd_name == b"pexpire":
         _pexpire(cmd, data)
+    elif len(cmd) == 2 and cmd_name == b"pttl":
+        _pttl(cmd, data)
     else:
         _encode_err(data, ERR_UNKNOWN, "unknown command")

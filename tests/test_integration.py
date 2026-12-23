@@ -280,6 +280,21 @@ class TestTTLServer(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(self.call(self.client(), b"get", b"k"), NIL)
 
+    def test_pttl_counts_down_then_the_key_is_gone(self):
+        c = self.client()
+        self.assertEqual(self.call(c, b"pttl", b"k"), ("int", -2))
+        self.call(c, b"set", b"k", b"v")
+        self.assertEqual(self.call(c, b"pttl", b"k"), ("int", -1))
+        self.call(c, b"pexpire", b"k", b"400")
+        kind, first = self.call(c, b"pttl", b"k")
+        self.assertEqual(kind, "int")
+        self.assertTrue(300 <= first <= 400, first)
+        time.sleep(0.15)
+        _, later = self.call(c, b"pttl", b"k")
+        self.assertTrue(0 <= later < first, (first, later))
+        time.sleep(0.4)
+        self.assertEqual(self.call(c, b"pttl", b"k"), ("int", -2))
+
     def test_long_ttl_does_not_crash_the_server(self):
         c = self.client()
         self.call(c, b"set", b"k", b"v")

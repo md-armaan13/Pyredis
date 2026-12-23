@@ -254,6 +254,10 @@ def process_key_deletion(now : int) -> None:
         nworks += 1
         if nworks >= K_MAX_EXPIRE_WORK:
             break
+def get_ttl(index: int) -> int:
+    deadline = g_heap[index].value
+    ttl_ms =  max(0,deadline - now_ms())
+    return ttl_ms
 
 def entry_set_ttl(node: HNode, ttl_ms: int) -> None:
     if ttl_ms < 0 and node.heap_idx is not None:

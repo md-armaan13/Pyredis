@@ -396,3 +396,122 @@ class TestExpireCommands(unittest.TestCase):
     def test_wrong_number_of_arguments(self):
         self.assertEqual(self.run_cmd(b"pexpire", b"k"), UNKNOWN)
         self.assertEqual(self.run_cmd(b"pexpire", b"k", b"1", b"2"), UNKNOWN)
+
+
+class TestPttlCommand(unittest.TestCase):
+    """PTTL key (lesson 13.9): -2 no key, -1 no TTL, else ms left, never below 0."""
+
+    NOW = 1_000_000
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        # Freeze the clock wherever the code reads it (db.py today; commands.py
+        # too if PTTL ever reads the time there and passes it down)
+        self.clocks = []
+        for target in ("pyredis.db.now_ms", "pyredis.commands.now_ms"):
+            patcher = mock.patch(target, return_value=self.NOW, create=True)
+            self.clocks.append(patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def set_now(self, now: int):
+        for clock in self.clocks:
+            clock.return_value = now
+
+    def run_cmd(self, *args):
+        out = bytearray()
+        quiet(commands.process_command, req_payload(*args), out)
+        return decode(out)
+
+    def test_missing_key_is_minus_2(self):
+        self.assertEqual(self.run_cmd(b"pttl", b"nope"), ("int", -2))
+
+    def test_key_without_a_ttl_is_minus_1(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", -1))
+
+    def test_reports_the_ttl_just_set(self):
+        # A single key's timer sits at heap index 0: `if not heap_idx` would call it -1
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", 5000))
+
+    def test_counts_down(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        self.set_now(self.NOW + 2500)
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", 2500))
+
+    def test_deadline_reached_is_0(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        self.set_now(self.NOW + 5000)
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", 0))
+
+    def test_overdue_but_not_yet_removed_is_clamped_to_0(self):
+        # Unclamped this would be -1 or -2, which mean "no TTL" and "no key"
+        self.run_cmd(b"set", b"a", b"v")
+        self.run_cmd(b"set", b"b", b"v")
+        self.run_cmd(b"pexpire", b"a", b"5000")
+        self.run_cmd(b"pexpire", b"b", b"5000")
+        for late in (1, 2, 10_000):
+            with self.subTest(ms_past_deadline=late):
+                self.set_now(self.NOW + 5000 + late)
+                self.assertEqual(self.run_cmd(b"pttl", b"a"), ("int", 0))
+                self.assertEqual(self.run_cmd(b"pttl", b"b"), ("int", 0))
+
+    def test_is_read_only(self):
+        # PTTL on an overdue key reports it; removing it is process_timers' job
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        self.set_now(self.NOW + 9000)
+        self.run_cmd(b"pttl", b"k")
+        self.assertEqual(len(db.g_heap), 1)
+        self.assertEqual(db.g_heap[0].value, self.NOW + 5000)
+        self.assertEqual(self.run_cmd(b"get", b"k"), ("str", b"v"))
+
+    def test_after_the_ttl_is_removed(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        self.run_cmd(b"pexpire", b"k", b"-1")
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", -1))
+
+    def test_after_del_and_after_del_then_set(self):
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        self.run_cmd(b"del", b"k")
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", -2))
+        self.run_cmd(b"set", b"k", b"v")
+        self.assertEqual(self.run_cmd(b"pttl", b"k"), ("int", -1))
+
+    def test_each_key_reports_its_own_ttl(self):
+        for key, ttl in ((b"a", b"900"), (b"b", b"100"), (b"c", b"500")):
+            self.run_cmd(b"set", key, b"v")
+            self.run_cmd(b"pexpire", key, ttl)
+        self.assertEqual(self.run_cmd(b"pttl", b"a"), ("int", 900))
+        self.assertEqual(self.run_cmd(b"pttl", b"b"), ("int", 100))
+        self.assertEqual(self.run_cmd(b"pttl", b"c"), ("int", 500))
+
+    def test_sorted_set_key(self):
+        self.run_cmd(b"zadd", b"z", b"1", b"m")
+        self.assertEqual(self.run_cmd(b"pttl", b"z"), ("int", -1))
+        self.run_cmd(b"pexpire", b"z", b"700")
+        self.assertEqual(self.run_cmd(b"pttl", b"z"), ("int", 700))
+
+    def test_corrupted_heap_idx_fails_loudly(self):
+        # A heap_idx past the end of the heap can only come from a bug elsewhere.
+        # PTTL must not cover it with a plausible -1 ("no TTL"); raising is fine,
+        # since process_read_buffer logs it and replies "internal error"
+        self.run_cmd(b"set", b"k", b"v")
+        self.run_cmd(b"pexpire", b"k", b"5000")
+        db.db_lookup_node(b"k").heap_idx = 99
+        out = bytearray()
+        try:
+            commands.process_command(req_payload(b"pttl", b"k"), out)
+        except Exception:
+            return
+        self.assertEqual(decode(out)[0], "err", "a broken heap_idx was answered as if nothing was wrong")
+
+    def test_wrong_number_of_arguments(self):
+        self.assertEqual(self.run_cmd(b"pttl"), UNKNOWN)
+        self.assertEqual(self.run_cmd(b"pttl", b"a", b"b"), UNKNOWN)
