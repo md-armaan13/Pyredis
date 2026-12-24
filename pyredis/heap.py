@@ -33,10 +33,10 @@ def heap_up(heap: list[HeapItem], index: int) -> None:
 
 def heap_down(heap: list[HeapItem], index: int) -> None:
     item = heap[index]
-    while heap_left_child(index) < len(heap):
+    left_index = heap_left_child(index)
+    while left_index < len(heap):
         minindex = index
-        left_index = heap_left_child(index)
-        right_index = heap_right_child(index)
+        right_index = left_index + 1
         left = heap[left_index]
         min_item = item
         if left.value < item.value :
@@ -49,6 +49,7 @@ def heap_down(heap: list[HeapItem], index: int) -> None:
         heap[index] = heap[minindex]
         heap[minindex].ref.heap_idx = index
         index = minindex
+        left_index = heap_left_child(index)
 
     heap[index] = item
     item.ref.heap_idx = index
