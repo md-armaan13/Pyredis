@@ -1,12 +1,16 @@
 """Unit tests for pyredis/db.py: finding a key's HNode, the owner of its TTL timer (Ch 13)."""
 
+import gc
 import random
+import threading
+import time
 import unittest
+import weakref
 from unittest import mock
 
 from pyredis import commands, db
 from pyredis.heap import heap_parent
-from pyredis.zset import ZSet
+from pyredis.zset import ZSet, dispose
 from tests.helpers import decode, quiet, req_payload
 
 
@@ -318,6 +322,124 @@ class TestDeleteRemovesTimer(TTLTestCase):
                 db.db_del(key)
             self.assert_heap_ok()
             self.assert_every_timer_has_a_live_key()
+
+
+class RecordingDict(dict):
+    """A ZSet index that remembers which thread started emptying it."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.cleared_on = []
+
+    def clear(self):
+        self.cleared_on.append(threading.current_thread())
+        super().clear()
+
+    def popitem(self):
+        if not self.cleared_on:
+            self.cleared_on.append(threading.current_thread())
+        return super().popitem()
+
+
+class TestLargeSortedSetDeletion(unittest.TestCase):
+    """Ch 14: sorted sets above K_LARGE_CONTAINER_SIZE are disposed on a worker thread."""
+
+    LIMIT = 10_000  # the book's k_large_container_size
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+
+    def make_zset(self, key: bytes, members: int) -> ZSet:
+        zset = ZSet()
+        for i in range(members):
+            zset.add(b"m%d" % i, float(i))
+        zset.index = RecordingDict(zset.index)
+        db.db_set(key, zset)
+        return zset
+
+    def wait_until_cleared(self, zset: ZSet):
+        # dispose() empties the index first and drops the root last, so wait for both
+        deadline = time.time() + 5
+        while (not zset.index.cleared_on or zset.tree.root is not None) and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(zset.index.cleared_on, "the sorted set was never disposed")
+        self.assertIsNone(zset.tree.root, "dispose() never finished")
+
+    def collect_leftovers(self, make_garbage) -> int:
+        """Run make_garbage with automatic GC off; return how many objects gc.collect() then frees."""
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        make_garbage()
+        return gc.collect()
+
+    def test_large_set_is_disposed_on_a_worker_thread(self):
+        zset = self.make_zset(b"big", self.LIMIT + 1)
+        self.assertTrue(db.db_del(b"big"))
+        self.wait_until_cleared(zset)
+        worker = zset.index.cleared_on[0]
+        self.assertIsNot(worker, threading.main_thread())
+        self.assertTrue(worker.daemon)
+        self.assertEqual(len(zset.index), 0)
+        self.assertIsNone(zset.tree.root)
+
+    def test_key_and_ttl_are_gone_before_db_del_returns(self):
+        # Detach and remove the timer on the main thread first; only then hand over
+        self.make_zset(b"big", self.LIMIT + 1)
+        db.entry_set_ttl(db.db_lookup_node(b"big"), 60_000)
+        db.db_del(b"big")
+        self.assertIsNone(db.db_lookup_node(b"big"))
+        self.assertEqual(db.g_heap, [])
+
+    def test_exactly_at_the_limit_is_disposed_inline(self):
+        # The book uses `>`: a set of exactly 10,000 members stays on the main thread
+        zset = self.make_zset(b"edge", self.LIMIT)
+        db.db_del(b"edge")
+        self.assertEqual(zset.index.cleared_on, [threading.main_thread()])
+
+    def test_small_set_is_disposed_inline(self):
+        zset = self.make_zset(b"small", 5)
+        db.db_del(b"small")
+        self.assertEqual(zset.index.cleared_on, [threading.main_thread()])
+        self.assertIsNone(zset.tree.root)
+
+    def test_string_values_still_delete(self):
+        db.db_set(b"s", b"v")
+        self.assertTrue(db.db_del(b"s"))
+        self.assertIsNone(db.db_lookup_node(b"s"))
+
+    def test_dispose_leaves_nothing_for_the_garbage_collector(self):
+        # Lesson 14.6: tree nodes point at each other (left/right and parent), so a
+        # dispose() that only drops the root leaves every node as cyclic garbage
+        # for a later gc pass. A real dispose breaks the links so refcounting frees
+        # each node right away
+        def make_garbage():
+            zset = ZSet()
+            for i in range(2000):
+                zset.add(b"m%d" % i, float(i))
+            dispose(zset)
+
+        self.assertEqual(self.collect_leftovers(make_garbage), 0)
+
+    def test_background_dispose_leaves_nothing_for_the_garbage_collector(self):
+        def make_garbage():
+            zset = self.make_zset(b"big", self.LIMIT + 1)
+            db.db_del(b"big")
+            self.wait_until_cleared(zset)
+
+        self.assertEqual(self.collect_leftovers(make_garbage), 0)
+
+    def test_the_worker_does_not_keep_a_disposed_set_alive(self):
+        # A worker sleeping in wait() must not still hold its last job's argument
+        zset = self.make_zset(b"big", self.LIMIT + 1)
+        alive = weakref.ref(zset)
+        db.db_del(b"big")
+        self.wait_until_cleared(zset)
+        del zset
+        gc.collect()
+        time.sleep(0.1)
+        self.assertIsNone(alive(), "the sorted set is still referenced after it was disposed")
 
 
 if __name__ == "__main__":

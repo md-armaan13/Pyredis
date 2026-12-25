@@ -2,11 +2,15 @@ from typing import Optional
 
 from pyredis.heap import HeapItem, heap_delete, heap_insert, heap_update
 from pyredis.utils import now_ms
-from pyredis.zset import ZSet
+from pyredis.zset import ZSet, dispose
+from pyredis.thread_pool import ThreadPool
 
 K_RESIZING_WORK = 128  # move at most 128 nodes per command
 K_MAX_LOAD_FACTOR = 8  # grow when there are 8 nodes per bucket on average
 K_MAX_EXPIRE_WORK = 2000
+K_LARGE_CONTAINER_SIZE = 10000
+
+thread_pool = ThreadPool(4)
 
 class HNode:
     """One key/value pair, and a link to the next node in the same bucket."""
@@ -293,9 +297,14 @@ def db_set(key: bytes, value: bytes) -> None:
 
 def db_del(key: bytes) -> bool:
 
-    deleted = g_map.delete(key)
-    if deleted is not None:
-        entry_set_ttl(deleted, -1)
+    node = g_map.delete(key)
+    if node is not None:
+        entry_set_ttl(node, -1)
+        if isinstance(node.val, ZSet):
+            if node.val.size() > K_LARGE_CONTAINER_SIZE:
+                    thread_pool.submit(dispose, node.val)
+            else:
+                dispose(node.val)
         return True
     return False
 

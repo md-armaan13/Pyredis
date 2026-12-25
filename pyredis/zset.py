@@ -93,3 +93,18 @@ class ZSet:
             result.append(node)
             r += 1
         return result
+
+def remove_reference(root):
+    if root is None:
+        return
+    remove_reference(root.left)
+    remove_reference(root.right)
+    root.parent = None
+    root.left = None
+    root.right = None
+
+def dispose(zset: ZSet):
+    """Dispose of the set."""
+    zset.index.clear()
+    remove_reference(zset.tree.root)
+    zset.tree.root = None
