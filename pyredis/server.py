@@ -9,7 +9,7 @@ def run_server(host: str = "127.0.0.1", port: int = 5050):
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     server_socket.bind((host, port))
-    server_socket.listen(1)
+    server_socket.listen(10)
 
     server_socket.setblocking(False)
 
