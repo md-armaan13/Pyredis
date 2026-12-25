@@ -1,6 +1,6 @@
 from typing import Optional
 
-from pyredis.avl import AVLNode, AVLTree
+from pyredis.datastructures.avl import AVLNode, AVLTree
 
 
 class ZNode(AVLNode):

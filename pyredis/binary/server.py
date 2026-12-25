@@ -1,9 +1,9 @@
 import socket
 
-from pyredis.event_loop import run_event_loop
+from pyredis.binary.event_loop import run_event_loop
 
 
-def run_server(host: str = "127.0.0.1", port: int = 5050):
+def run_server(host: str = "127.0.0.1", port: int = 6379):
 
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -18,7 +18,7 @@ def run_server(host: str = "127.0.0.1", port: int = 5050):
 
 def __main__():
     try:
-        print("Starting server on 127.0.0.1:5050")
+        print("Starting server on 127.0.0.1:6379")
         run_server()
     except KeyboardInterrupt:
         print("Server shutting down...")

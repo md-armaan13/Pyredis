@@ -91,3 +91,35 @@ def parse_req(data: bytes) -> Optional[list[bytes]]:
         return None
 
     return cmd
+
+
+class ProtocolError(Exception):
+    """The byte stream can't be split into requests; the connection must be closed."""
+
+
+def try_parse(rbuf: bytearray) -> Optional[tuple[Optional[list[bytes]], int]]:
+    """Frame the first request in rbuf, without removing it.
+
+    Returns None while rbuf holds less than one whole request. Otherwise returns
+    (cmd, consumed): consumed is the request's size including its header, and cmd
+    is its arguments, or None if the payload is malformed.
+    Raises ProtocolError if the length header is over MAX_MSG_SIZE.
+    """
+    if len(rbuf) < 4:
+        return None  # not enough data to read the length header
+    (length,) = struct.unpack("<I", rbuf[:4])
+    if length > MAX_MSG_SIZE:
+        raise ProtocolError("Message length exceeds maximum allowed size")
+    if len(rbuf) < 4 + length:
+        return None
+    return parse_req(bytes(rbuf[4 : 4 + length])), 4 + length
+
+
+def frame_reply(wbuf: bytearray, data: bytearray) -> None:
+    """Append one serialized reply to wbuf behind its 4-byte length header."""
+    if len(data) > MAX_MSG_SIZE:
+        print("Error: Response length exceeds maximum allowed size")
+        data.clear()
+        _encode_err(data, ERR_2BIG, "response too large")
+    wbuf.extend(struct.pack("<I", len(data)))
+    wbuf.extend(data)

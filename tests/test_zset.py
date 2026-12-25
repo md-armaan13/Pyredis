@@ -1,10 +1,10 @@
-"""Unit tests for pyredis/zset.py: members ordered by (score, name)."""
+"""Unit tests for pyredis/datastructures/zset.py: members ordered by (score, name)."""
 
 import bisect
 import random
 import unittest
 
-from pyredis.zset import ZSet
+from pyredis.datastructures.zset import ZSet
 from tests.test_avl import verify
 
 

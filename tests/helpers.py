@@ -5,8 +5,8 @@ import socket
 import struct
 import sys
 
-from pyredis.networking import Conn
-from pyredis.protocol import (
+from pyredis.binary.networking import Conn
+from pyredis.binary.protocol import (
     ERR_ARG,
     ERR_UNKNOWN,
     SER_ARR,

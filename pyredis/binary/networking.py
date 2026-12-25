@@ -1,11 +1,16 @@
 import select
 import socket
-import struct
 
-from pyredis.commands import process_command
-from pyredis.db import db_next_deadline, process_key_deletion
-from pyredis.dlist import DNode, DList
-from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE, _encode_err
+from pyredis.binary.commands import process_command
+from pyredis.binary.db import db_next_deadline, process_key_deletion
+from pyredis.binary.protocol import (
+    ERR_UNKNOWN,
+    ProtocolError,
+    _encode_err,
+    frame_reply,
+    try_parse,
+)
+from pyredis.datastructures.dlist import DList, DNode
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
@@ -129,48 +134,33 @@ def flush_buffer(conn: Conn):
 
 
 def process_read_buffer(conn: Conn):
-    if len(conn.rbuf) < 4:
-        # Not enough data to read the length header
-        return
-
-    while len(conn.rbuf) >= 4:
-        # Unpack length (little-endian uint32)
+    while True:
         if len(conn.wbuf) - conn.wbuf_sent > MAX_WBUF:
             print("Write buffer exceeds maximum allowed size")
             break
 
-        length = struct.unpack("<I", conn.rbuf[:4])[0]
-
-        if length > MAX_MSG_SIZE:
-            print("Error: Message length exceeds maximum allowed size")
+        try:
+            parsed = try_parse(conn.rbuf)
+        except ProtocolError as e:
+            print("Error:", e)
             conn.state = STATE_DELETE
             return
-
-        if len(conn.rbuf) < 4 + length:
+        if parsed is None:
             # Not enough data yet, but replies for earlier messages may already be in wbuf
             break
-
-        payload = bytes(conn.rbuf[4 : 4 + length])
-        # print("Received payload:", payload.decode('utf-8', errors='replace'))
+        cmd, consumed = parsed
 
         # Execute the Command
         data = bytearray()
         try:
-            process_command(payload, data)
+            process_command(cmd, data)
         except Exception as e:
             print("Command error", e)
             data.clear()
             _encode_err(data, ERR_UNKNOWN, "internal error")
 
-        if len(data) > MAX_MSG_SIZE:
-            print("Error: Response length exceeds maximum allowed size")
-            data.clear()
-            _encode_err(data, ERR_2BIG, "response too large")
-
-        del conn.rbuf[: 4 + length]  # Remove processed data from rbuf
-
-        conn.wbuf.extend(struct.pack("<I", len(data)))
-        conn.wbuf.extend(data)
+        del conn.rbuf[:consumed]  # Remove processed data from rbuf
+        frame_reply(conn.wbuf, data)
 
     # All replies for this batch are buffered, switch to write if there is anything to send
     if conn.wbuf:

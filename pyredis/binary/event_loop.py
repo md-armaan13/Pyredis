@@ -1,7 +1,7 @@
 import select
 import socket
 
-from pyredis.networking import Conn, accept_new_connection, connection_io, next_timeout_ms, process_timers
+from pyredis.binary.networking import Conn, accept_new_connection, connection_io, next_timeout_ms, process_timers
 
 
 def run_event_loop(server_socket: socket.socket):

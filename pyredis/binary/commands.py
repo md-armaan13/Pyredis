@@ -1,7 +1,8 @@
 import math
+from typing import Optional
 
-from pyredis.db import db_del, db_get, db_keys, db_lookup_node, db_set, entry_set_ttl, get_ttl
-from pyredis.protocol import (
+from pyredis.binary.db import db_del, db_get, db_keys, db_lookup_node, db_set, entry_set_ttl, get_ttl
+from pyredis.binary.protocol import (
     ERR_ARG,
     ERR_TYPE,
     ERR_UNKNOWN,
@@ -11,9 +12,8 @@ from pyredis.protocol import (
     _encode_int,
     _encode_nill,
     _encode_str,
-    parse_req,
 )
-from pyredis.zset import ZSet
+from pyredis.datastructures.zset import ZSet
 
 INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
@@ -159,9 +159,8 @@ def _pttl(cmd: list[bytes], data: bytearray) -> None:
     ttl_ms = get_ttl(heap_idx)
     _encode_int(data, ttl_ms)
 
-def process_command(req_payload: bytes, data: bytearray) -> None:
-    cmd = parse_req(req_payload)
-
+def process_command(cmd: Optional[list[bytes]], data: bytearray) -> None:
+    # cmd is None when the protocol framed a request but couldn't parse its payload
     if cmd is None or len(cmd) == 0:
         _encode_err(data, ERR_ARG, "bad request")
         return

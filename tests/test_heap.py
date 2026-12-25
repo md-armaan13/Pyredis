@@ -1,9 +1,9 @@
-"""Unit tests for pyredis/heap.py: the binary min-heap behind TTL timers (Ch 13)."""
+"""Unit tests for pyredis/datastructures/heap.py: the binary min-heap behind TTL timers (Ch 13)."""
 
 import random
 import unittest
 
-from pyredis.heap import (
+from pyredis.datastructures.heap import (
     HeapItem,
     heap_delete,
     heap_down,

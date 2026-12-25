@@ -1,11 +1,12 @@
-"""Unit tests for pyredis/commands.py: GET/SET/DEL against the keyspace."""
+"""Unit tests for pyredis/binary/commands.py: GET/SET/DEL against the keyspace."""
 
 import unittest
 from unittest import mock
 
-from pyredis import commands, db
-from pyredis.protocol import ERR_ARG, ERR_TYPE
-from pyredis.zset import ZSet
+from pyredis.binary import commands, db
+from pyredis.binary import protocol
+from pyredis.binary.protocol import ERR_ARG, ERR_TYPE
+from pyredis.datastructures.zset import ZSet
 from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, decode, quiet, req_payload
 
 EXPECT_FLOAT = ("err", ERR_ARG, b"expect float")
@@ -20,7 +21,7 @@ class TestProcessCommand(unittest.TestCase):
 
     def run_payload(self, payload: bytes) -> tuple:
         out = bytearray()
-        quiet(commands.process_command, payload, out)
+        quiet(commands.process_command, quiet(protocol.parse_req, payload), out)
         return decode(out)
 
     def run_cmd(self, *args):
@@ -92,7 +93,7 @@ class TestKeys(unittest.TestCase):
 
     def run_cmd(self, *args):
         out = bytearray()
-        quiet(commands.process_command, req_payload(*args), out)
+        quiet(commands.process_command, list(args), out)
         return decode(out)
 
     def keys(self) -> list[bytes]:
@@ -147,7 +148,7 @@ class TestSortedSetCommands(unittest.TestCase):
 
     def run_cmd(self, *args):
         out = bytearray()
-        quiet(commands.process_command, req_payload(*args), out)
+        quiet(commands.process_command, list(args), out)
         return decode(out)
 
     def zset(self, key: bytes) -> ZSet:
@@ -326,13 +327,13 @@ class TestExpireCommands(unittest.TestCase):
     def setUp(self):
         db.g_map.clear()
         db.g_heap.clear()
-        patcher = mock.patch("pyredis.db.now_ms", return_value=self.NOW)
+        patcher = mock.patch("pyredis.binary.db.now_ms", return_value=self.NOW)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def run_cmd(self, *args):
         out = bytearray()
-        quiet(commands.process_command, req_payload(*args), out)
+        quiet(commands.process_command, list(args), out)
         return decode(out)
 
     def deadline(self, key: bytes):
@@ -409,7 +410,7 @@ class TestPttlCommand(unittest.TestCase):
         # Freeze the clock wherever the code reads it (db.py today; commands.py
         # too if PTTL ever reads the time there and passes it down)
         self.clocks = []
-        for target in ("pyredis.db.now_ms", "pyredis.commands.now_ms"):
+        for target in ("pyredis.binary.db.now_ms", "pyredis.binary.commands.now_ms"):
             patcher = mock.patch(target, return_value=self.NOW, create=True)
             self.clocks.append(patcher.start())
             self.addCleanup(patcher.stop)
@@ -420,7 +421,7 @@ class TestPttlCommand(unittest.TestCase):
 
     def run_cmd(self, *args):
         out = bytearray()
-        quiet(commands.process_command, req_payload(*args), out)
+        quiet(commands.process_command, list(args), out)
         return decode(out)
 
     def test_missing_key_is_minus_2(self):
@@ -507,7 +508,7 @@ class TestPttlCommand(unittest.TestCase):
         db.db_lookup_node(b"k").heap_idx = 99
         out = bytearray()
         try:
-            commands.process_command(req_payload(b"pttl", b"k"), out)
+            commands.process_command([b"pttl", b"k"], out)
         except Exception:
             return
         self.assertEqual(decode(out)[0], "err", "a broken heap_idx was answered as if nothing was wrong")

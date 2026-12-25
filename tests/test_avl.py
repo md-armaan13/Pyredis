@@ -1,10 +1,10 @@
-"""Unit tests for pyredis/avl.py: insert, delete, balance and rank."""
+"""Unit tests for pyredis/datastructures/avl.py: insert, delete, balance and rank."""
 
 import math
 import random
 import unittest
 
-from pyredis.avl import AVLNode, AVLTree
+from pyredis.datastructures.avl import AVLNode, AVLTree
 
 
 class Data(AVLNode):

@@ -1,4 +1,4 @@
-"""Unit tests for pyredis/networking.py: buffers and the connection state machine,
+"""Unit tests for pyredis/binary/networking.py: buffers and the connection state machine,
 using a socketpair instead of a real server."""
 
 import os
@@ -9,11 +9,11 @@ import time
 import unittest
 from unittest import mock
 
-from pyredis import db, networking
-from pyredis.dlist import DList
-from pyredis.networking import STATE_READ, STATE_WRITE, STATE_DELETE
-from pyredis.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE
-from pyredis.zset import ZSet
+from pyredis.binary import db, networking
+from pyredis.datastructures.dlist import DList
+from pyredis.binary.networking import STATE_READ, STATE_WRITE, STATE_DELETE
+from pyredis.binary.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE
+from pyredis.datastructures.zset import ZSet
 from tests.helpers import (
     BAD_REQ,
     NIL,
@@ -141,7 +141,7 @@ class TestProcessReadBuffer(unittest.TestCase):
 
     def test_command_writing_partial_reply_then_failing(self):
         # Half a reply must not leak out ahead of the error
-        def fail_midway(payload, out):
+        def fail_midway(cmd, out):
             out.extend(b"\x02\x05\x00")
             raise RuntimeError("boom")
 
@@ -153,7 +153,7 @@ class TestProcessReadBuffer(unittest.TestCase):
         )
 
     def test_oversized_reply_becomes_2big_error(self):
-        def huge_reply(payload, out):
+        def huge_reply(cmd, out):
             out.extend(b"x" * (MAX_MSG_SIZE + 1))
 
         with mock.patch.object(networking, "process_command", side_effect=huge_reply):
@@ -166,7 +166,7 @@ class TestProcessReadBuffer(unittest.TestCase):
 
     def test_max_size_reply_is_sent(self):
         # A reply of exactly MAX_MSG_SIZE bytes is allowed
-        def max_reply(payload, out):
+        def max_reply(cmd, out):
             out.extend(
                 b"\x02"
                 + struct.pack("<I", MAX_MSG_SIZE - 5)

@@ -1,9 +1,9 @@
-"""Unit tests for pyredis/dlist.py: the circular doubly linked list."""
+"""Unit tests for pyredis/datastructures/dlist.py: the circular doubly linked list."""
 
 import random
 import unittest
 
-from pyredis.dlist import DList, DNode
+from pyredis.datastructures.dlist import DList, DNode
 
 
 def items(lst: DList) -> list[DNode]:

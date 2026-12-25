@@ -8,7 +8,7 @@ import sys
 import time
 import unittest
 
-from pyredis.protocol import MAX_MSG_SIZE
+from pyredis.binary.protocol import MAX_MSG_SIZE
 from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, frame, read_reply, req
 
 
@@ -33,7 +33,7 @@ class TestServerIntegration(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                f"from pyredis.server import run_server; run_server(port={cls.port})",
+                f"from pyredis.binary.server import run_server; run_server(port={cls.port})",
             ],
             cwd=ROOT,
             stdout=subprocess.DEVNULL,
@@ -228,7 +228,7 @@ class TestTTLServer(unittest.TestCase):
     def setUp(self):
         self.port = free_port()
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", f"from pyredis.server import run_server; run_server(port={self.port})"],
+            [sys.executable, "-c", f"from pyredis.binary.server import run_server; run_server(port={self.port})"],
             cwd=ROOT,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,

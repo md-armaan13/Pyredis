@@ -1,4 +1,4 @@
-"""Unit tests for pyredis/db.py: finding a key's HNode, the owner of its TTL timer (Ch 13)."""
+"""Unit tests for pyredis/binary/db.py: finding a key's HNode, the owner of its TTL timer (Ch 13)."""
 
 import gc
 import random
@@ -8,10 +8,10 @@ import unittest
 import weakref
 from unittest import mock
 
-from pyredis import commands, db
-from pyredis.heap import heap_parent
-from pyredis.zset import ZSet, dispose
-from tests.helpers import decode, quiet, req_payload
+from pyredis.binary import commands, db
+from pyredis.datastructures.heap import heap_parent
+from pyredis.datastructures.zset import ZSet, dispose
+from tests.helpers import decode, quiet
 
 
 NOW = 1_000_000  # the frozen clock used by the TTL tests
@@ -110,7 +110,7 @@ class TTLTestCase(unittest.TestCase):
         db.g_map.clear()
         db.g_heap.clear()
         # db.py did `from pyredis.utils import now_ms`, so the name to patch is db's own copy
-        patcher = mock.patch("pyredis.db.now_ms", return_value=NOW)
+        patcher = mock.patch("pyredis.binary.db.now_ms", return_value=NOW)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -250,7 +250,7 @@ class TestDeleteRemovesTimer(TTLTestCase):
 
     def run_cmd(self, *args) -> tuple:
         out = bytearray()
-        quiet(commands.process_command, req_payload(*args), out)
+        quiet(commands.process_command, list(args), out)
         return decode(out)
 
     def test_del_removes_the_timer(self):

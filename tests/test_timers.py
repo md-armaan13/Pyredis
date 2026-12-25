@@ -10,10 +10,10 @@ import time
 import unittest
 from unittest import mock
 
-from pyredis import db, networking
-from pyredis.dlist import DList
-from pyredis.heap import heap_parent, heap_update
-from pyredis.networking import IDLE_TIMEOUT_MS
+from pyredis.binary import db, networking
+from pyredis.datastructures.dlist import DList
+from pyredis.datastructures.heap import heap_parent, heap_update
+from pyredis.binary.networking import IDLE_TIMEOUT_MS
 from pyredis.utils import now_ms
 from tests.helpers import make_conn, quiet, read_reply, req
 
@@ -222,7 +222,7 @@ class TestProcessTimersTTL(TimerTestCase):
         later = self.add_ttl(b"later", 60_000)
         db.g_heap[due.heap_idx].value = frozen
         db.g_heap[later.heap_idx].value = frozen + 1
-        with mock.patch("pyredis.networking.now_ms", return_value=frozen):
+        with mock.patch("pyredis.binary.networking.now_ms", return_value=frozen):
             self.run_timers()
         self.assertIsNone(db.db_lookup_node(b"due"))
         self.assertIsNotNone(db.db_lookup_node(b"later"))
@@ -310,9 +310,9 @@ class TestIdleTimeoutServer(unittest.TestCase):
         cls.port = s.getsockname()[1]
         s.close()
         code = (
-            "from pyredis import networking\n"
+            "from pyredis.binary import networking\n"
             f"networking.IDLE_TIMEOUT_MS = {cls.TIMEOUT_MS}\n"
-            "from pyredis.server import run_server\n"
+            "from pyredis.binary.server import run_server\n"
             f"run_server(port={cls.port})\n"
         )
         cls.proc = subprocess.Popen(
