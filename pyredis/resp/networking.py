@@ -53,23 +53,23 @@ def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
         close_conn(conn, poller, connections)
 
 def fill_buffer(conn: Conn) -> bool:
-
-    # The kernel buffer may hold more than 4096 bytes, so the loop keeps calling recv until the buffer is empty. On a non-blocking socket, an empty buffer means recv raises BlockingIOError
-    while True:
-        try:
-            # client ──network──▶ [ kernel receive buffer for fd 5 ] ──recv()──▶ your program (chunk)
-            # 4096 means it's a maximum, not an exact amount. If only 20 bytes are waiting, you get 20.
-            chunk = conn.con_socket.recv(4096)
-            if not chunk:
-                # Connection closed by client
-                conn.state = STATE_DELETE
-                return False
-
-            conn.rbuf.extend(chunk)
-        except BlockingIOError:
-            # stop reading when no more data is available
-            break
-
+    """
+    Returns True if bytes arrived. Returns False if none are waiting, or if the client
+    closed: the caller has already answered every request read before this call.
+    """
+    try:
+        # client ──network──▶ [ kernel receive buffer for fd 5 ] ──recv()──▶ your program (chunk)
+        # 4096 means it's a maximum, not an exact amount. If only 20 bytes are waiting, you get 20.
+        chunk = conn.con_socket.recv(4096)
+    except BlockingIOError:
+        # The kernel buffer is empty: wait for the next POLLIN
+        return False
+    if not chunk:
+        # Connection closed by client. Anything left in rbuf is half a request that
+        # can never be completed, so it is dropped with the connection
+        conn.state = STATE_DELETE
+        return False
+    conn.rbuf.extend(chunk)
     return True
 
 
@@ -183,11 +183,9 @@ def connection_io(
     # client is sending data and server is ready to read
     elif conn.state == STATE_READ:
         try:
-            # fill the buffer with bytes received from the client so that no bytes are lost and process them sequentially
-            buffer_ready = fill_buffer(conn)
-
-            # buffer_ready can be False when the client closes the connection midway so we delete the connection and clean buffer
-            if buffer_ready:
+            # The loop stops when the kernel buffer is empty, the client has closed,
+            # the send buffer is full (STATE_WRITE) or the connection is marked for delete
+            while conn.state == STATE_READ and fill_buffer(conn):
                 process_and_flush(conn)
 
         except OSError as e:

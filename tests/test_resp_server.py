@@ -189,6 +189,27 @@ class TestStage3MultiplePings(RespServerTestCase):
         s.settimeout(1)
         self.assertEqual(s.recv(1024), b"", "more bytes after EOF: is b'' answered as a command?")
 
+    def test_request_arriving_with_the_close_is_answered(self):
+        # PING and FIN back-to-back land in one poll event; reading until EOF before
+        # processing used to drop the PING unanswered (0 of 20 in the demo)
+        for _ in range(10):
+            s = self.connect()
+            time.sleep(0.02)  # let the server register the connection first
+            s.sendall(PING)
+            s.shutdown(socket.SHUT_WR)
+            self.assertEqual(recv_line(s), b"+PONG\r\n")
+
+    def test_complete_requests_before_eof_are_answered_and_half_a_request_dropped(self):
+        s = self.connect()
+        time.sleep(0.02)
+        s.sendall(PING * 3 + b"*2\r\n$4\r\nECH")
+        s.shutdown(socket.SHUT_WR)
+        s.settimeout(2)
+        data = b""
+        while chunk := s.recv(4096):
+            data += chunk
+        self.assertEqual(data, b"+PONG\r\n" * 3)  # then EOF: the half command can never complete
+
     @unittest.skipUnless(shutil.which("redis-cli"), "redis-cli not installed")
     def test_redis_cli_three_pings_on_one_connection(self):
         result = subprocess.run(
