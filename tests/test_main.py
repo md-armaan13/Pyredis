@@ -1,48 +1,12 @@
 """Tests for pyredis/__main__.py: the launcher that picks a server with --protocol and --port."""
 
-import os
 import signal
 import socket
 import subprocess
 import sys
-import time
 import unittest
 
-from tests.helpers import NIL, OK, read_reply, req
-
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-def launch(*args: str) -> subprocess.Popen:
-    return subprocess.Popen(
-        [sys.executable, "-m", "pyredis", *args],
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def wait_for_port(proc: subprocess.Popen, port: int) -> None:
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited early: {proc.stderr.read()}")
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-            return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError("server did not start")
+from tests.helpers import NIL, OK, ROOT, free_port, launch, read_reply, req, wait_for_port
 
 
 class TestBinaryLauncher(unittest.TestCase):

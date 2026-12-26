@@ -3,7 +3,9 @@
 import os
 import socket
 import struct
+import subprocess
 import sys
+import time
 
 from pyredis.binary.networking import Conn
 from pyredis.binary.protocol import (
@@ -126,3 +128,42 @@ def quiet(fn, *args):
             return fn(*args)
         finally:
             sys.stdout = old
+
+
+# Running a server through the launcher (python3 -m pyredis) in a subprocess
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def launch(*args: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-m", "pyredis", *args],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def wait_for_port(proc: subprocess.Popen, port: int) -> None:
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"server exited before accepting connections (exit code {proc.returncode})"
+                f"\nstdout: {proc.stdout.read()!r}\nstderr: {proc.stderr.read()!r}"
+            )
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError("server did not start")
