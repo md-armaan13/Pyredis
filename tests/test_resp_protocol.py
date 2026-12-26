@@ -11,6 +11,7 @@ from pyredis.resp.protocol import (
     _encode_err,
     _encode_null,
     _encode_simple,
+    _parse_int,
     _read_bulk,
     _read_header,
     try_parse,
@@ -395,6 +396,40 @@ class TestEncoders(unittest.TestCase):
                 out = bytearray()
                 _encode_bulk(out, value)
                 self.assertEqual(_read_bulk(out, 0), (value, len(out)))
+
+
+class TestParseInt(unittest.TestCase):
+    """_parse_int reads a strict int64 the way Redis's string2ll does: an int or None.
+    Every rejection below was checked against Redis 8.4 ("value is not an integer or out of range")."""
+
+    def test_plain_integers(self):
+        for raw, value in ((b"0", 0), (b"7", 7), (b"10", 10), (b"100", 100), (b"-7", -7), (b"-100", -100)):
+            with self.subTest(raw=raw):
+                self.assertEqual(_parse_int(raw), value)
+
+    def test_int64_limits(self):
+        self.assertEqual(_parse_int(b"9223372036854775807"), 2**63 - 1)
+        self.assertEqual(_parse_int(b"-9223372036854775808"), -(2**63))
+
+    def test_just_outside_int64(self):
+        self.assertIsNone(_parse_int(b"9223372036854775808"))
+        self.assertIsNone(_parse_int(b"-9223372036854775809"))
+        self.assertIsNone(_parse_int(b"99999999999999999999"))
+
+    def test_what_int_accepts_but_redis_rejects(self):
+        for raw in (b"+100", b" 100", b"100 ", b"1_0", b"100\n", b"\t1"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(_parse_int(raw))
+
+    def test_leading_zeros(self):
+        for raw in (b"007", b"-007", b"00", b"-0", b"01"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(_parse_int(raw))
+
+    def test_not_numbers(self):
+        for raw in (b"", b"-", b"--1", b"1-", b"abc", b"1.5", b"1e3", b"0x10"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(_parse_int(raw))
 
 if __name__ == "__main__":
     unittest.main()

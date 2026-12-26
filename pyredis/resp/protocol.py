@@ -1,14 +1,14 @@
 from typing import Optional
 
-PROTO_INLINE_MAX_SIZE = 64 * 1024  # longest header line we'll wait for (Redis: same)
-PROTO_MAX_BULK_LEN = (
-    512 * 1024 * 1024
-)  # largest single argument (Redis: proto-max-bulk-len)
-MAX_ARGS = 1024 * 1024  # your choice; Redis allows up to INT_MAX
+PROTO_INLINE_MAX_SIZE = 64 * 1024  # longest header line we'll wait for
+PROTO_MAX_BULK_LEN = 512 * 1024 * 1024  # largest single argument
+MAX_ARGS = 1024 * 1024
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
 
 
 def _encode_simple(data: bytearray, b: bytes) -> None:
-    """Append a RESP simple string: +<b>\r\n."""
+    """App end a RESP simple string: +<b>\r\n."""
     data.extend(b"+" + b + b"\r\n")
 
 
@@ -25,6 +25,24 @@ def _encode_err(data: bytearray, msg: str) -> None:
 def _encode_null(data: bytearray) -> None:
     """Append a RESP null bulk string: $-1\r\n (a missing value, not an empty one)."""
     data.extend(b"$-1\r\n")
+
+
+def _parse_int(b: bytes) -> Optional[int]:
+    """A strict int64, as Redis's string2ll reads it; None if b isn't one.
+
+    One optional leading '-', then ASCII digits only: no '+', spaces, '_' or
+    newlines, which int() would accept. No leading zeros either: "0" is fine,
+    "007" and "-0" are not.
+    """
+    digits = b[1:] if b.startswith(b"-") else b
+    if not digits.isdigit():
+        return None  # also catches b"" and a lone b"-"
+    if digits.startswith(b"0") and b != b"0":
+        return None
+    value = int(b)
+    if value < INT64_MIN or value > INT64_MAX:
+        return None
+    return value
 
 
 def _read_header(rbuf: bytearray, pos: int, prefix: bytes) -> Optional[tuple[int, int]]:

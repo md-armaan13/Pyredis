@@ -398,5 +398,67 @@ class TestStage6SetGet(RespServerTestCase):
         self.assertEqual(cli("GET", "foo"), "hello world")
 
 
+class TestStage7Expiry(RespServerTestCase):
+    """The tester: SET key value PX 100, GET at once, sleep 101 ms, GET again and expect $-1."""
+
+    def connect(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def call(self, s: socket.socket, *args: bytes) -> bytes:
+        s.sendall(resp_cmd(*args))
+        return read_resp(s)
+
+    def test_like_the_tester(self):
+        key, value = os.urandom(5).hex().encode(), os.urandom(5).hex().encode()
+        s = self.connect()
+        self.assertEqual(self.call(s, b"set", key, value, b"px", b"100"), b"+OK\r\n")
+        self.assertEqual(self.call(s, b"get", key), b"$10\r\n" + value + b"\r\n")
+        time.sleep(0.101)
+        self.assertEqual(self.call(s, b"get", key), b"$-1\r\n")
+
+    def test_expiry_is_seen_by_every_client(self):
+        writer, reader = self.connect(), self.connect()
+        self.call(writer, b"SET", b"k", b"v", b"PX", b"100")
+        self.assertEqual(self.call(reader, b"GET", b"k"), b"$1\r\nv\r\n")
+        time.sleep(0.15)
+        self.assertEqual(self.call(reader, b"GET", b"k"), b"$-1\r\n")
+
+    def test_key_without_ttl_does_not_expire(self):
+        s = self.connect()
+        self.call(s, b"SET", b"forever", b"v")
+        self.call(s, b"SET", b"brief", b"v", b"PX", b"50")
+        time.sleep(0.1)
+        self.assertEqual(self.call(s, b"GET", b"forever"), b"$1\r\nv\r\n")
+        self.assertEqual(self.call(s, b"GET", b"brief"), b"$-1\r\n")
+
+    def test_invalid_expiry_is_rejected_and_the_connection_stays_usable(self):
+        s = self.connect()
+        self.assertEqual(self.call(s, b"SET", b"k", b"v", b"PX", b"0"), b"-ERR invalid expire time in 'set' command\r\n")
+        self.assertEqual(self.call(s, b"GET", b"k"), b"$-1\r\n")
+        self.assertEqual(self.call(s, b"PING"), b"+PONG\r\n")
+
+    @unittest.skipUnless(shutil.which("redis-cli"), "redis-cli not installed")
+    def test_redis_cli_px(self):
+        def cli(*args):
+            r = subprocess.run(["redis-cli", "-p", str(self.port), *args], capture_output=True, text=True, timeout=10)
+            return r.stdout.rstrip("\n")
+        self.assertEqual(cli("SET", "foo", "bar", "PX", "100"), "OK")
+        self.assertEqual(cli("GET", "foo"), "bar")
+        time.sleep(0.2)
+        self.assertEqual(cli("GET", "foo"), "")  # nil prints as an empty line when stdout isn't a terminal
+
+
+class TestNoIdleTimeout(RespServerTestCase):
+    def test_a_quiet_client_stays_connected(self):
+        # Redis: timeout 0. The book server closes clients after 5 s; this one must not
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        time.sleep(5.5)
+        s.sendall(PING)
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+
+
 if __name__ == "__main__":
     unittest.main()

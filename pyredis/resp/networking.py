@@ -1,69 +1,64 @@
 import select
 import socket
 
-from pyredis.datastructures.dlist import DList, DNode
 from pyredis.resp.commands import process_command
 from pyredis.resp.db import db_next_deadline, process_key_deletion
 from pyredis.resp.protocol import ProtocolError, _encode_err, try_parse
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
-IDLE_TIMEOUT_MS = 5000
 MAX_POLL_TIMEOUT_MS = (1 << 31) - 1
-
-idle_list = DList()
+TCP_KEEPALIVE_S = 300  # Redis's tcp-keepalive default
 
 STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
 
 
-class Conn(DNode):
+class Conn:
     def __init__(self, con_socket: socket.socket):
-        super().__init__()
         self.con_socket = con_socket
         self.fd = con_socket.fileno()
         self.state = STATE_READ
         self.rbuf = bytearray()
         self.wbuf = bytearray()
         self.wbuf_sent = 0
-        self.last_active_ms = now_ms()
 
 
 def next_timeout_ms() -> int:
     """Return the number of milliseconds to sleep until the next event."""
-    conn = idle_list.front()
     ttl_deadline = db_next_deadline()
     now = now_ms()
     timeout = -1
-    if conn is None and ttl_deadline is None:
-        return timeout  # no connections: sleep until something happens
-    if conn is None:
+    if ttl_deadline is not None:
         timeout = max(0, ttl_deadline - now)
-    elif ttl_deadline is None:
-        timeout = max(0, conn.last_active_ms + IDLE_TIMEOUT_MS - now)
-    else:
-        conn_deadline = conn.last_active_ms + IDLE_TIMEOUT_MS
-        timeout = min(max(0, conn_deadline - now), max(0, ttl_deadline - now))
     return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 
 def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
     poller.unregister(conn.fd)
     conn.con_socket.close()
-    idle_list.detach(conn)
     del connections[conn.fd]
 
 
-def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
-    now = now_ms()
-    while True:
-        conn = idle_list.front()
-        if conn is None:
-            break
-        if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
-            break
-        close_conn(conn, poller, connections)
+def _enable_keepalive(sock: socket.socket, interval: int = TCP_KEEPALIVE_S) -> None:
+    """Detect dead peers like Redis's anetKeepAlive: first probe after `interval` seconds
+    of silence, then every interval/3 seconds; 3 unanswered probes mark the socket broken.
+
+    Option names differ by platform, so each is looked up at run time (C uses #ifdef).
+    """
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    idle_opt = getattr(socket, "TCP_KEEPIDLE", None)  # Linux
+    if idle_opt is None:
+        idle_opt = getattr(socket, "TCP_KEEPALIVE", None)  # macOS
+    if idle_opt is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, idle_opt, interval)
+    intvl_opt = getattr(socket, "TCP_KEEPINTVL", None)
+    if intvl_opt is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, intvl_opt, max(1, interval // 3))
+    cnt_opt = getattr(socket, "TCP_KEEPCNT", None)
+    if cnt_opt is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, cnt_opt, 3)
 
 
 def fill_buffer(conn: Conn) -> bool:
@@ -94,13 +89,17 @@ def accept_new_connection(
         # accept the connection
         con_socket, _ = server_socket.accept()
 
+        try:
+            _enable_keepalive(con_socket)
+        except OSError as e:
+            print("Error enabling TCP keepalive:", e)
+
         # mark it non-blocking
         con_socket.setblocking(False)
 
         conn = Conn(con_socket)
 
         connections[conn.fd] = conn
-        idle_list.push_back(conn)
 
         # register the connection with the poller use the same fd of connection we save in dict
         poller.register(conn.fd, select.POLLIN)
@@ -181,14 +180,6 @@ def process_and_flush(conn: Conn):
 
 def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
     now = now_ms()
-    while True:
-        conn = idle_list.front()
-        if conn is None:
-            break
-        if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
-            break
-        close_conn(conn, poller, connections)
-
     process_key_deletion(now)
 
 
@@ -199,9 +190,6 @@ def connection_io(
     # since event is a bit mask, and it can be combination of events, we need to check each event
     # so if POLLERR or POLLNVAL is set (alone or with other bits), treat it as an error
     # POLLHUP is not an error, it just means the client closed the connection
-    conn.last_active_ms = now_ms()
-    idle_list.detach(conn)
-    idle_list.push_back(conn)
 
     if event & (select.POLLERR | select.POLLNVAL):
         # Socket error or invalid fd, nothing more can be done with this connection
