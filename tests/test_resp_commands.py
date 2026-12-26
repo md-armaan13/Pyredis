@@ -2,6 +2,7 @@
 
 import unittest
 
+from pyredis.resp import db
 from pyredis.resp.commands import process_command
 
 
@@ -92,6 +93,55 @@ class TestUnknownCommand(unittest.TestCase):
         reply = run(b"FO\r\n+OK")
         self.assertTrue(reply.startswith(b"-ERR unknown command"))
         self.assertEqual(reply.count(b"\r\n"), 1, reply)
+
+
+class TestGetSet(unittest.TestCase):
+    def setUp(self):
+        db.g_map.clear()
+
+    def test_get_missing_key_is_null(self):
+        self.assertEqual(run(b"GET", b"foo"), b"$-1\r\n")
+
+    def test_set_replies_ok_as_a_simple_string(self):
+        self.assertEqual(run(b"SET", b"foo", b"bar"), b"+OK\r\n")
+
+    def test_set_then_get(self):
+        run(b"SET", b"foo", b"bar")
+        self.assertEqual(run(b"GET", b"foo"), b"$3\r\nbar\r\n")
+
+    def test_set_replaces(self):
+        run(b"SET", b"foo", b"bar")
+        self.assertEqual(run(b"SET", b"foo", b"baz"), b"+OK\r\n")
+        self.assertEqual(run(b"GET", b"foo"), b"$3\r\nbaz\r\n")
+
+    def test_empty_value_is_an_empty_string_not_null(self):
+        run(b"SET", b"k", b"")
+        self.assertEqual(run(b"GET", b"k"), b"$0\r\n\r\n")
+
+    def test_command_names_any_case_keys_exact_case(self):
+        run(b"sEt", b"foo", b"bar")
+        self.assertEqual(run(b"gEt", b"foo"), b"$3\r\nbar\r\n")
+        self.assertEqual(run(b"GET", b"FOO"), b"$-1\r\n")
+
+    def test_values_are_stored_byte_for_byte(self):
+        for value in (b"hello world", b"a\r\n+OK", bytes(range(256)), "é".encode()):
+            with self.subTest(value=value):
+                run(b"SET", b"k", value)
+                self.assertEqual(run(b"GET", b"k"), b"$%d\r\n%s\r\n" % (len(value), value))
+
+    def test_set_with_an_unknown_option_is_a_syntax_error_and_stores_nothing(self):
+        # Redis checks options before storing: a rejected SET changes no data
+        self.assertEqual(run(b"SET", b"new", b"v", b"FOO"), b"-ERR syntax error\r\n")
+        self.assertEqual(run(b"GET", b"new"), b"$-1\r\n")
+        run(b"SET", b"old", b"v1")
+        self.assertEqual(run(b"SET", b"old", b"v2", b"EX", b"10"), b"-ERR syntax error\r\n")
+        self.assertEqual(run(b"GET", b"old"), b"$2\r\nv1\r\n")
+
+    def test_arity_errors(self):
+        self.assertEqual(run(b"GET"), b"-ERR wrong number of arguments for 'get' command\r\n")
+        self.assertEqual(run(b"GET", b"a", b"b"), b"-ERR wrong number of arguments for 'get' command\r\n")
+        self.assertEqual(run(b"SET", b"k"), b"-ERR wrong number of arguments for 'set' command\r\n")
+        self.assertEqual(run(b"SET"), b"-ERR wrong number of arguments for 'set' command\r\n")
 
 
 if __name__ == "__main__":

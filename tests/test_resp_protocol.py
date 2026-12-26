@@ -9,6 +9,7 @@ from pyredis.resp.protocol import (
     ProtocolError,
     _encode_bulk,
     _encode_err,
+    _encode_null,
     _encode_simple,
     _read_bulk,
     _read_header,
@@ -362,6 +363,30 @@ class TestEncoders(unittest.TestCase):
         out = bytearray(b"+PONG\r\n")
         _encode_err(out, "ERR x")
         self.assertEqual(out, b"+PONG\r\n-ERR x\r\n")
+
+    def test_null(self):
+        out = bytearray()
+        _encode_null(out)
+        self.assertEqual(out, b"$-1\r\n")
+
+    def test_null_is_not_an_empty_string(self):
+        # A missing key ($-1) and a key holding "" ($0) must look different to a client
+        null, empty = bytearray(), bytearray()
+        _encode_null(null)
+        _encode_bulk(empty, b"")
+        self.assertNotEqual(null, empty)
+
+    def test_null_appends(self):
+        out = bytearray(b"+OK\r\n")
+        _encode_null(out)
+        self.assertEqual(out, b"+OK\r\n$-1\r\n")
+
+    def test_a_null_reply_is_not_a_valid_request_argument(self):
+        # Servers may answer "no value"; clients may not send one
+        out = bytearray()
+        _encode_null(out)
+        with self.assertRaises(ProtocolError):
+            _read_bulk(out, 0)
 
     def test_bulk_round_trips_through_the_parser(self):
         # Writing and reading are mirrors: _read_bulk gets back exactly what _encode_bulk wrote

@@ -16,9 +16,16 @@ def _encode_bulk(data: bytearray, b: bytes) -> None:
     """Append a RESP bulk string: $<len>\r\n<b>\r\n."""
     data.extend(b"$" + str(len(b)).encode() + b"\r\n" + b + b"\r\n")
 
+
 def _encode_err(data: bytearray, msg: str) -> None:
-      """Append a RESP error: -<msg>\r\n, with any \r or \n in msg turned into spaces."""
-      data.extend(b"-" + msg.replace("\r", " ").replace("\n", " ").encode() + b"\r\n")
+    """Append a RESP error: -<msg>\r\n, with any \r or \n in msg turned into spaces."""
+    data.extend(b"-" + msg.replace("\r", " ").replace("\n", " ").encode() + b"\r\n")
+
+
+def _encode_null(data: bytearray) -> None:
+    """Append a RESP null bulk string: $-1\r\n (a missing value, not an empty one)."""
+    data.extend(b"$-1\r\n")
+
 
 def _read_header(rbuf: bytearray, pos: int, prefix: bytes) -> Optional[tuple[int, int]]:
     """Read a '<prefix><integer>\r\n' line starting at rbuf[pos].

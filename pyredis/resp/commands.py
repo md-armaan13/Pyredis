@@ -1,6 +1,12 @@
 from typing import Optional
 
-from pyredis.resp.protocol import _encode_err, _encode_simple, _encode_bulk
+from pyredis.resp.db import db_get, db_set
+from pyredis.resp.protocol import (
+    _encode_err,
+    _encode_null,
+    _encode_simple,
+    _encode_bulk,
+)
 
 
 def _ping(cmd: list[bytes], data: bytearray) -> None:
@@ -19,9 +25,30 @@ def _echo(cmd: list[bytes], data: bytearray) -> None:
         _encode_err(data, "ERR wrong number of arguments for 'echo' command")
 
 
+def _get(cmd: list[bytes], data: bytearray) -> None:
+    key = cmd[1]
+    value = db_get(key)
+    if value is None:
+        _encode_null(data)
+    else:
+        _encode_bulk(data, value)
+
+
+def _set(cmd: list[bytes], data: bytearray) -> None:
+    if len(cmd) > 3:
+        _encode_err(data, "ERR syntax error")
+        return
+    key = cmd[1]
+    value = cmd[2]
+    db_set(key, value)
+    _encode_simple(data, b"OK")
+
+
 COMMANDS = {
     b"ping": (_ping, -1),
     b"echo": (_echo, 2),
+    b"get": (_get, 2),
+    b"set": (_set, -3),
 }
 
 
@@ -31,7 +58,9 @@ def get_error_string(cmd: list[bytes]) -> str:
     error_string = f"ERR unknown command '{cmd[0].decode(errors='replace')}'"
     if args:
         error_string += ", with args beginning with: "
-        error_string += "".join(f"'{arg.decode(errors='replace')}' " for arg in args[:3])
+        error_string += "".join(
+            f"'{arg.decode(errors='replace')}' " for arg in args[:3]
+        )
     return error_string
 
 

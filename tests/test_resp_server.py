@@ -241,7 +241,6 @@ class TestStage3MultiplePings(RespServerTestCase):
         self.assertEqual(recv_line(t), b"+PONG\r\n")
 
 
-
 class TestStage5Echo(RespServerTestCase):
     """The tester sends ECHO with a random argument and expects it back as a bulk string."""
 
@@ -331,6 +330,73 @@ class TestStage5Echo(RespServerTestCase):
         good = self.connect()
         good.sendall(resp_cmd(b"ECHO", b"still here"))
         self.assertEqual(read_resp(good), b"$10\r\nstill here\r\n")
+
+
+class TestStage6SetGet(RespServerTestCase):
+    """The tester SETs a random key to a random value, expects +OK, then GETs it back."""
+
+    def connect(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def call(self, s: socket.socket, *args: bytes) -> bytes:
+        s.sendall(resp_cmd(*args))
+        return read_resp(s)
+
+    def test_set_then_get_like_the_tester(self):
+        key, value = os.urandom(6).hex().encode(), os.urandom(6).hex().encode()
+        s = self.connect()
+        self.assertEqual(self.call(s, b"set", key, value), b"+OK\r\n")
+        self.assertEqual(self.call(s, b"get", key), b"$12\r\n" + value + b"\r\n")
+
+    def test_missing_key_is_null(self):
+        self.assertEqual(self.call(self.connect(), b"GET", b"nope"), b"$-1\r\n")
+
+    def test_another_connection_sees_the_value(self):
+        # One keyspace per server, shared by every client
+        writer, reader = self.connect(), self.connect()
+        self.assertEqual(self.call(writer, b"SET", b"shared", b"yes"), b"+OK\r\n")
+        self.assertEqual(self.call(reader, b"GET", b"shared"), b"$3\r\nyes\r\n")
+
+    def test_value_outlives_the_connection_that_set_it(self):
+        s = self.connect()
+        self.call(s, b"SET", b"k", b"v")
+        s.close()
+        self.assertEqual(self.call(self.connect(), b"GET", b"k"), b"$1\r\nv\r\n")
+
+    def test_pipelined_set_and_get(self):
+        s = self.connect()
+        s.sendall(resp_cmd(b"SET", b"p", b"1") + resp_cmd(b"GET", b"p") + resp_cmd(b"SET", b"p", b"2") + resp_cmd(b"GET", b"p"))
+        self.assertEqual(
+            [read_resp(s) for _ in range(4)],
+            [b"+OK\r\n", b"$1\r\n1\r\n", b"+OK\r\n", b"$1\r\n2\r\n"],
+        )
+
+    def test_many_clients_each_with_their_own_key(self):
+        clients = [self.connect() for _ in range(20)]
+        for i, c in enumerate(clients):
+            c.sendall(resp_cmd(b"SET", b"client:%d" % i, b"value:%d" % i))
+        for c in clients:
+            self.assertEqual(read_resp(c), b"+OK\r\n")
+        for i, c in enumerate(reversed(clients)):
+            j = len(clients) - 1 - i
+            self.assertEqual(self.call(c, b"GET", b"client:%d" % j), b"$%d\r\nvalue:%d\r\n" % (len(b"value:%d" % j), j))
+
+    def test_large_value(self):
+        value = os.urandom(200_000)
+        s = self.connect()
+        self.assertEqual(self.call(s, b"SET", b"big", value), b"+OK\r\n")
+        self.assertEqual(self.call(s, b"GET", b"big"), b"$200000\r\n" + value + b"\r\n")
+
+    @unittest.skipUnless(shutil.which("redis-cli"), "redis-cli not installed")
+    def test_redis_cli_set_and_get_from_separate_connections(self):
+        def cli(*args):
+            r = subprocess.run(["redis-cli", "-p", str(self.port), *args], capture_output=True, text=True, timeout=10)
+            return r.stdout.rstrip("\n")
+        self.assertEqual(cli("SET", "foo", "hello world"), "OK")
+        self.assertEqual(cli("GET", "foo"), "hello world")
+
 
 if __name__ == "__main__":
     unittest.main()
