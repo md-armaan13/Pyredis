@@ -4,6 +4,7 @@ Each server runs through the launcher (python3 -m pyredis --port N), exactly as
 CodeCrafters runs it, except on a free port: the real redis-server may hold 6379.
 """
 
+import os
 import shutil
 import signal
 import socket
@@ -12,7 +13,7 @@ import subprocess
 import time
 import unittest
 
-from tests.helpers import free_port, launch, wait_for_port
+from tests.helpers import free_port, launch, recv_exact, wait_for_port
 
 PING = b"*1\r\n$4\r\nPING\r\n"
 
@@ -23,6 +24,14 @@ def resp_cmd(*args: bytes) -> bytes:
     for a in args:
         out += b"$%d\r\n%s\r\n" % (len(a), a)
     return out
+
+
+def read_resp(sock: socket.socket) -> bytes:
+    # One RESP reply as raw bytes: its first line, plus the data if it's a bulk string
+    line = recv_line(sock)
+    if line.startswith(b"$") and not line.startswith(b"$-"):
+        return line + recv_exact(sock, int(line[1:-2]) + 2)
+    return line
 
 
 def recv_line(sock: socket.socket, timeout: float = 3.0) -> bytes:
@@ -143,6 +152,164 @@ class TestStage2Ping(RespServerTestCase):
         self.assertIsNone(self.proc.poll(), "one client's reset took the whole server down")
         self.assertEqual(self.ping(), b"+PONG\r\n")
 
+
+class TestStage3MultiplePings(RespServerTestCase):
+    """The tester sends PING three times on one connection, waiting for each +PONG.
+    Pipelined and split requests need a parser, so their tests arrive with Stage 5."""
+
+    def connect(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def test_three_pings_on_one_connection(self):
+        s = self.connect()
+        for _ in range(3):
+            s.sendall(PING)
+            self.assertEqual(recv_line(s), b"+PONG\r\n")
+
+    def test_connection_stays_open_after_a_reply(self):
+        s = self.connect()
+        s.sendall(PING)
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+        s.settimeout(0.5)
+        with self.assertRaises(TimeoutError, msg="the server closed after one reply"):
+            s.recv(1024)  # nothing more to say, but still listening for the next command
+        s.settimeout(3)
+        s.sendall(PING)
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+
+    def test_server_closes_after_the_client_says_eof(self):
+        # shutdown(SHUT_WR) sends FIN: the server's recv() returns b"" while we can still read.
+        # One PING must get exactly one PONG, then the server closes its side too
+        s = self.connect()
+        s.sendall(PING)
+        s.shutdown(socket.SHUT_WR)
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+        s.settimeout(1)
+        self.assertEqual(s.recv(1024), b"", "more bytes after EOF: is b'' answered as a command?")
+
+    @unittest.skipUnless(shutil.which("redis-cli"), "redis-cli not installed")
+    def test_redis_cli_three_pings_on_one_connection(self):
+        result = subprocess.run(
+            ["redis-cli", "-p", str(self.port)],
+            input="PING\nPING\nPING\n", capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.stdout.split(), ["PONG", "PONG", "PONG"], result.stderr)
+
+    def test_next_client_is_served_after_the_first_leaves(self):
+        first = self.connect()
+        for _ in range(2):
+            first.sendall(PING)
+            self.assertEqual(recv_line(first), b"+PONG\r\n")
+        first.close()
+        second = self.connect()
+        second.sendall(PING)
+        self.assertEqual(recv_line(second), b"+PONG\r\n")
+
+    def test_client_resetting_mid_conversation_does_not_kill_the_server(self):
+        s = self.connect()
+        s.sendall(PING)
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()  # RST while the server is blocked in recv()
+        time.sleep(0.3)
+        self.assertIsNone(self.proc.poll(), "a reset mid-conversation took the server down")
+        t = self.connect()
+        t.sendall(PING)
+        self.assertEqual(recv_line(t), b"+PONG\r\n")
+
+
+
+class TestStage5Echo(RespServerTestCase):
+    """The tester sends ECHO with a random argument and expects it back as a bulk string."""
+
+    def connect(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def assert_nothing_more(self, s: socket.socket) -> None:
+        s.settimeout(0.3)
+        with self.assertRaises(TimeoutError, msg="unexpected extra bytes from the server"):
+            s.recv(1024)
+        s.settimeout(3)
+
+    def test_echo(self):
+        s = self.connect()
+        s.sendall(resp_cmd(b"ECHO", b"hey"))
+        self.assertEqual(read_resp(s), b"$3\r\nhey\r\n")
+
+    def test_random_argument_like_the_tester(self):
+        word = os.urandom(8).hex().encode()
+        s = self.connect()
+        s.sendall(resp_cmd(b"echo", word))
+        self.assertEqual(read_resp(s), b"$16\r\n" + word + b"\r\n")
+
+    def test_names_are_case_insensitive_over_the_wire(self):
+        s = self.connect()
+        for name in (b"ECHO", b"echo", b"EcHo"):
+            s.sendall(resp_cmd(name, b"x"))
+            self.assertEqual(read_resp(s), b"$1\r\nx\r\n")
+
+    @unittest.skipUnless(shutil.which("redis-cli"), "redis-cli not installed")
+    def test_redis_cli_echo(self):
+        for args, expected in ((["ECHO", "hey"], "hey"), (["ECHO", "hello world"], "hello world")):
+            result = subprocess.run(
+                ["redis-cli", "-p", str(self.port), *args], capture_output=True, text=True, timeout=10
+            )
+            self.assertEqual(result.stdout.rstrip("\n"), expected, result.stderr)
+
+    def test_pipelined_commands_each_get_a_reply_in_order(self):
+        # Lesson 3's failure: three commands in one write used to get one reply
+        s = self.connect()
+        s.sendall(resp_cmd(b"PING") + resp_cmd(b"ECHO", b"a") + resp_cmd(b"PING"))
+        self.assertEqual([read_resp(s) for _ in range(3)], [b"+PONG\r\n", b"$1\r\na\r\n", b"+PONG\r\n"])
+        self.assert_nothing_more(s)
+
+    def test_command_split_across_many_writes_gets_one_reply(self):
+        # Lesson 3's other failure: one command in pieces used to get one reply per piece
+        s = self.connect()
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for byte in resp_cmd(b"ECHO", b"hey"):
+            s.sendall(bytes([byte]))
+            time.sleep(0.005)
+        self.assertEqual(read_resp(s), b"$3\r\nhey\r\n")
+        self.assert_nothing_more(s)
+
+    def test_large_value_round_trips(self):
+        # Larger than one recv() and one send(): exercises rbuf and wbuf across many calls
+        value = os.urandom(200_000)
+        s = self.connect()
+        s.sendall(resp_cmd(b"ECHO", value))
+        self.assertEqual(read_resp(s), b"$200000\r\n" + value + b"\r\n")
+
+    def test_unknown_command_keeps_the_connection_usable(self):
+        s = self.connect()
+        s.sendall(resp_cmd(b"FOO", b"a"))
+        self.assertTrue(read_resp(s).startswith(b"-ERR unknown command 'FOO'"))
+        s.sendall(resp_cmd(b"PING"))
+        self.assertEqual(read_resp(s), b"+PONG\r\n")
+
+    def test_arity_error_keeps_the_connection_usable(self):
+        s = self.connect()
+        s.sendall(resp_cmd(b"ECHO"))
+        self.assertEqual(read_resp(s), b"-ERR wrong number of arguments for 'echo' command\r\n")
+        s.sendall(resp_cmd(b"ECHO", b"ok"))
+        self.assertEqual(read_resp(s), b"$2\r\nok\r\n")
+
+    def test_protocol_error_closes_only_that_connection(self):
+        bad = self.connect()
+        bad.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        bad.settimeout(2)
+        try:
+            self.assertEqual(bad.recv(1024), b"", "the server kept a garbage connection open")
+        except ConnectionResetError:
+            pass  # closing with unread bytes sends RST: also a close
+        self.assertIsNone(self.proc.poll(), "a protocol error took the server down")
+        good = self.connect()
+        good.sendall(resp_cmd(b"ECHO", b"still here"))
+        self.assertEqual(read_resp(good), b"$10\r\nstill here\r\n")
 
 if __name__ == "__main__":
     unittest.main()
