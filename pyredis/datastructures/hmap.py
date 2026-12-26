@@ -176,7 +176,7 @@ class HMap:
             return None
         return node.val
 
-    def insert(self, key: bytes, val: bytes) -> None:
+    def insert(self, key: bytes, val: bytes) -> HNode:
         """Set key to val: update the node if the key exists, else add a new one.
 
         New nodes always go into ht1. Starts a resize once ht1 averages
@@ -194,6 +194,7 @@ class HMap:
                 self._start_resizing()
 
         self._help_resizing()
+        return node
 
     def delete(self, key: bytes) -> HNode | None:
         """Delete a key and return its HNode, or None if the key is missing."""

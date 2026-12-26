@@ -3,6 +3,7 @@ import socket
 
 from pyredis.datastructures.dlist import DList, DNode
 from pyredis.resp.commands import process_command
+from pyredis.resp.db import db_next_deadline, process_key_deletion
 from pyredis.resp.protocol import ProtocolError, _encode_err, try_parse
 from pyredis.utils import now_ms
 
@@ -16,6 +17,7 @@ STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
 
+
 class Conn(DNode):
     def __init__(self, con_socket: socket.socket):
         super().__init__()
@@ -27,13 +29,23 @@ class Conn(DNode):
         self.wbuf_sent = 0
         self.last_active_ms = now_ms()
 
+
 def next_timeout_ms() -> int:
     """Return the number of milliseconds to sleep until the next event."""
     conn = idle_list.front()
+    ttl_deadline = db_next_deadline()
     now = now_ms()
-    if not conn:
-        return -1
-    return max(0, conn.last_active_ms + IDLE_TIMEOUT_MS - now)
+    timeout = -1
+    if conn is None and ttl_deadline is None:
+        return timeout  # no connections: sleep until something happens
+    if conn is None:
+        timeout = max(0, ttl_deadline - now)
+    elif ttl_deadline is None:
+        timeout = max(0, conn.last_active_ms + IDLE_TIMEOUT_MS - now)
+    else:
+        conn_deadline = conn.last_active_ms + IDLE_TIMEOUT_MS
+        timeout = min(max(0, conn_deadline - now), max(0, ttl_deadline - now))
+    return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 
 def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
@@ -42,8 +54,9 @@ def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) ->
     idle_list.detach(conn)
     del connections[conn.fd]
 
+
 def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
-    now  = now_ms()
+    now = now_ms()
     while True:
         conn = idle_list.front()
         if conn is None:
@@ -51,6 +64,7 @@ def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
         if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
             break
         close_conn(conn, poller, connections)
+
 
 def fill_buffer(conn: Conn) -> bool:
     """
@@ -163,6 +177,19 @@ def process_and_flush(conn: Conn):
             return  # kernel send buffer full, wait for POLLOUT
         # wbuf fully drained: rbuf may still hold requests held back by MAX_WBUF,
         # and no POLLIN will come for them, so loop and process them now
+
+
+def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
+    now = now_ms()
+    while True:
+        conn = idle_list.front()
+        if conn is None:
+            break
+        if conn.last_active_ms + IDLE_TIMEOUT_MS > now:
+            break
+        close_conn(conn, poller, connections)
+
+    process_key_deletion(now)
 
 
 def connection_io(
