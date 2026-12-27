@@ -11,7 +11,7 @@ from unittest import mock
 from pyredis.binary import commands, db
 from pyredis.datastructures.heap import heap_parent
 from pyredis.datastructures.zset import ZSet, dispose
-from tests.helpers import decode, quiet
+from tests.binary.helpers import decode, quiet
 
 
 NOW = 1_000_000  # the frozen clock used by the TTL tests

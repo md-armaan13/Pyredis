@@ -5,7 +5,7 @@ import random
 import unittest
 
 from pyredis.datastructures.zset import ZSet
-from tests.test_avl import verify
+from tests.datastructures.test_avl import verify
 
 
 def members(z: ZSet) -> list[tuple[bytes, float]]:

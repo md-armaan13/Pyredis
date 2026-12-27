@@ -15,9 +15,9 @@ from pyredis.datastructures.dlist import DList
 from pyredis.datastructures.heap import heap_parent, heap_update
 from pyredis.binary.networking import IDLE_TIMEOUT_MS
 from pyredis.utils import now_ms
-from tests.helpers import make_conn, quiet, read_reply, req
+from tests.helpers import ROOT
+from tests.binary.helpers import make_conn, quiet, read_reply, req
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class TimerTestCase(unittest.TestCase):

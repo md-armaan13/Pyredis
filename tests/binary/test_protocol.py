@@ -16,7 +16,7 @@ from pyredis.binary.protocol import (
     _encode_nill,
     _encode_str,
 )
-from tests.helpers import decode, quiet, req, req_payload, split_replies
+from tests.binary.helpers import decode, quiet, req, req_payload, split_replies
 
 
 class TestParseReq(unittest.TestCase):

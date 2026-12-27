@@ -6,7 +6,8 @@ import subprocess
 import sys
 import unittest
 
-from tests.helpers import NIL, OK, ROOT, free_port, launch, read_reply, req, wait_for_port
+from tests.helpers import ROOT, free_port, launch, wait_for_port
+from tests.binary.helpers import NIL, OK, read_reply, req
 
 
 class TestBinaryLauncher(unittest.TestCase):

@@ -9,7 +9,7 @@ from unittest import mock
 
 from pyredis.resp import db, networking
 from pyredis.resp.networking import MAX_POLL_TIMEOUT_MS, TCP_KEEPALIVE_S, Conn, _enable_keepalive, next_timeout_ms, process_timers
-from tests.helpers import resp_server_thread
+from tests.resp.helpers import resp_server_thread
 
 
 def tcp_pair() -> tuple[socket.socket, socket.socket]:

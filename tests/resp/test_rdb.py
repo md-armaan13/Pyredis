@@ -1,6 +1,6 @@
 """Unit tests for pyredis/resp/rdb.py: reading RDB files (CodeCrafters RDB stages 2-6).
 
-tests/data/redis-8.4-*.rdb were written by a real redis-server 8.4 (SET ..., then SAVE):
+data/redis-8.4-*.rdb (next to this file) were written by a real redis-server 8.4 (SET ..., then SAVE):
   one-key   SET foo bar
   strings   one key for every way Redis stores a string (see STRINGS), "later" with
             PXAT 4102444800000, and "elsewhere" = "x" in database 1
@@ -25,7 +25,7 @@ from pyredis.resp.rdb import (
 )
 from tests.helpers import ROOT
 
-DATA = os.path.join(ROOT, "tests", "data")
+DATA = os.path.join(os.path.dirname(__file__), "data")
 
 STRINGS = {
     b"foo": b"bar",

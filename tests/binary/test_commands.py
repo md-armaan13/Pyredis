@@ -7,7 +7,7 @@ from pyredis.binary import commands, db
 from pyredis.binary import protocol
 from pyredis.binary.protocol import ERR_ARG, ERR_TYPE
 from pyredis.datastructures.zset import ZSet
-from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, decode, quiet, req_payload
+from tests.binary.helpers import BAD_REQ, NIL, OK, UNKNOWN, decode, quiet, req_payload
 
 EXPECT_FLOAT = ("err", ERR_ARG, b"expect float")
 EXPECT_ZSET = ("err", ERR_TYPE, b"expect zset")

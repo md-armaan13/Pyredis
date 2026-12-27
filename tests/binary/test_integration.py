@@ -9,10 +9,10 @@ import time
 import unittest
 
 from pyredis.binary.protocol import MAX_MSG_SIZE
-from tests.helpers import BAD_REQ, NIL, OK, UNKNOWN, frame, read_reply, req
+from tests.helpers import ROOT
+from tests.binary.helpers import BAD_REQ, NIL, OK, UNKNOWN, frame, read_reply, req
 
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def free_port() -> int:

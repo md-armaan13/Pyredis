@@ -14,7 +14,8 @@ from pyredis.datastructures.dlist import DList
 from pyredis.binary.networking import STATE_READ, STATE_WRITE, STATE_DELETE
 from pyredis.binary.protocol import ERR_2BIG, ERR_UNKNOWN, MAX_MSG_SIZE
 from pyredis.datastructures.zset import ZSet
-from tests.helpers import (
+from tests.helpers import recv_exact
+from tests.binary.helpers import (
     BAD_REQ,
     NIL,
     OK,
@@ -22,7 +23,6 @@ from tests.helpers import (
     make_conn,
     quiet,
     read_reply,
-    recv_exact,
     req,
     split_replies,
 )

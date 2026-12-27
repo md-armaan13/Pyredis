@@ -416,7 +416,7 @@ class TestKeys(unittest.TestCase):
 
     def test_matches_redis_for_every_recorded_pattern(self):
         # Recorded from redis-server 8.4: these keys, then KEYS <pattern> for each pattern
-        with open(os.path.join(ROOT, "tests", "data", "redis-8.4-keys-patterns.json")) as f:
+        with open(os.path.join(os.path.dirname(__file__), "data", "redis-8.4-keys-patterns.json")) as f:
             recorded = json.load(f)
         for key in recorded["keys"]:
             db.db_set(key.encode("latin-1"), b"1")

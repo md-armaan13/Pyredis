@@ -1,5 +1,5 @@
 """Unit tests for pyredis/resp/stringmatch.py: Redis's glob matching. The full comparison with
-real Redis is in test_resp_commands.TestKeys (tests/data/redis-8.4-keys-patterns.json)."""
+real Redis is in test_commands.TestKeys (data/redis-8.4-keys-patterns.json)."""
 
 import unittest
 
