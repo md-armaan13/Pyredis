@@ -1,0 +1,100 @@
+"""Tests for the RESP server's configuration: --dir/--dbfilename flags into resp/config.py's g_config."""
+
+import ast
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from pyredis import __main__ as launcher
+from pyredis.resp import config
+from pyredis.resp.server import run_server
+from tests.helpers import ROOT, free_port, launch, wait_for_port
+
+
+class TestLauncherFlags(unittest.TestCase):
+    """The tester starts the program with --dir <tmp> --dbfilename <word>.rdb."""
+
+    def run_main(self, *argv):
+        with mock.patch.object(sys, "argv", ["pyredis", *argv]), \
+             mock.patch("pyredis.resp.server.run_server") as fake, \
+             mock.patch("builtins.print"):
+            launcher.main()
+        return fake.call_args.kwargs
+
+    def test_flags_reach_the_resp_server(self):
+        kwargs = self.run_main("--port", "6380", "--dir", "/tmp/redis-files", "--dbfilename", "dump.rdb")
+        self.assertEqual((kwargs["port"], kwargs["dir"], kwargs["dbfilename"]), (6380, "/tmp/redis-files", "dump.rdb"))
+
+    def test_defaults_are_redis_defaults(self):
+        # Redis starts with dir ./ (reported as the full path) and dbfilename dump.rdb
+        kwargs = self.run_main()
+        self.assertEqual((kwargs["dir"], kwargs["dbfilename"]), (os.getcwd(), "dump.rdb"))
+
+    def test_resp_server_starts_with_the_testers_flags(self):
+        port = free_port()
+        proc = launch("--port", str(port), "--dir", "/tmp/redis-files", "--dbfilename", "dump.rdb")
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        wait_for_port(proc, port)  # an unknown flag would make argparse exit before listening
+
+    def test_binary_server_still_starts_through_the_launcher(self):
+        port = free_port()
+        proc = launch("--protocol", "binary", "--port", str(port))
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        wait_for_port(proc, port)
+
+
+class TestRunServerStoresConfig(unittest.TestCase):
+    """run_server stores the settings before its event loop starts. The loop is replaced by a
+    stub, so no server is left running to share resp.db with later tests."""
+
+    def config_when_the_loop_starts(self, **kwargs) -> dict:
+        self.enterContext(mock.patch.dict(config.g_config))  # put back after the test
+        seen = {}
+        with mock.patch("pyredis.resp.server.run_event_loop") as loop, mock.patch("builtins.print"):
+            loop.side_effect = lambda server_socket: seen.update(config.g_config)
+            run_server(port=free_port(), **kwargs)
+        loop.call_args.args[0].close()
+        return seen
+
+    def test_values_are_stored_as_bytes_under_bytes_keys(self):
+        # CONFIG GET looks names up as bytes straight from the parser
+        seen = self.config_when_the_loop_starts(dir="/tmp/redis-files", dbfilename="dump.rdb")
+        self.assertEqual((seen[b"dir"], seen[b"dbfilename"]), (b"/tmp/redis-files", b"dump.rdb"))
+        self.assertTrue(all(type(k) is bytes and type(v) is bytes for k, v in seen.items()))
+
+    def test_dir_is_stored_exactly_as_given(self):
+        # On macOS /var is a link to /private/var; the tester compares with the path it passed
+        seen = self.config_when_the_loop_starts(dir="/var/tmp", dbfilename="x.rdb")
+        self.assertEqual(seen[b"dir"], b"/var/tmp")
+
+    def test_paths_that_are_not_utf8_keep_their_exact_bytes(self):
+        # Python decodes such a byte from argv as a lone surrogate; encoding with
+        # errors="replace" would turn it into "?" and name a different file
+        seen = self.config_when_the_loop_starts(
+            dir=os.fsdecode(b"/tmp/caf\xe9"), dbfilename=os.fsdecode(b"d\xffmp.rdb"))
+        self.assertEqual((seen[b"dir"], seen[b"dbfilename"]), (b"/tmp/caf\xe9", b"d\xffmp.rdb"))
+
+    def test_settings_not_given_keep_their_defaults(self):
+        config.g_config.update({b"dir": b"/the/default", b"dbfilename": b"default.rdb"})
+        seen = self.config_when_the_loop_starts()
+        self.assertEqual((seen[b"dir"], seen[b"dbfilename"]), (b"/the/default", b"default.rdb"))
+
+
+class TestDefaults(unittest.TestCase):
+    def test_config_has_real_defaults_before_the_server_starts(self):
+        # A handler test calls process_command without run_server: every value must already be bytes.
+        # A fresh interpreter, so no other test has touched g_config; started in a temp directory
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run(
+                [sys.executable, "-c", "from pyredis.resp.config import g_config; print(repr(g_config))"],
+                cwd=tmp, env={**os.environ, "PYTHONPATH": ROOT}, capture_output=True, text=True, check=True,
+            ).stdout
+            expected = {b"dir": os.fsencode(os.path.realpath(tmp)), b"dbfilename": b"dump.rdb"}
+        self.assertEqual(ast.literal_eval(out), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

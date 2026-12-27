@@ -2,7 +2,6 @@
 
 import select
 import socket
-import threading
 import time
 import types
 import unittest
@@ -10,8 +9,7 @@ from unittest import mock
 
 from pyredis.resp import db, networking
 from pyredis.resp.networking import MAX_POLL_TIMEOUT_MS, TCP_KEEPALIVE_S, Conn, _enable_keepalive, next_timeout_ms, process_timers
-from pyredis.resp.server import run_server
-from tests.helpers import free_port
+from tests.helpers import resp_server_thread
 
 
 def tcp_pair() -> tuple[socket.socket, socket.socket]:
@@ -93,18 +91,7 @@ class TestActiveExpiryInARunningServer(unittest.TestCase):
     def test_unread_key_is_deleted_on_time(self):
         db.g_map.clear()
         db.g_heap.clear()
-        port = free_port()
-        threading.Thread(target=run_server, kwargs={"port": port}, daemon=True).start()
-        deadline = time.time() + 3
-        while True:
-            try:
-                s = socket.create_connection(("127.0.0.1", port), timeout=2)
-                break
-            except OSError:
-                if time.time() > deadline:
-                    raise
-                time.sleep(0.02)
-        self.addCleanup(s.close)
+        s = resp_server_thread(self)
         s.sendall(b"*5\r\n$3\r\nSET\r\n$5\r\nghost\r\n$1\r\nv\r\n$2\r\nPX\r\n$2\r\n80\r\n")
         self.assertEqual(s.recv(64), b"+OK\r\n")
         self.assertEqual(db.g_map.lookup(b"ghost"), b"v")
@@ -114,18 +101,6 @@ class TestActiveExpiryInARunningServer(unittest.TestCase):
 
 
 IDLE_OPT = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE")
-
-
-def start_server_thread(port: int) -> socket.socket:
-    threading.Thread(target=run_server, kwargs={"port": port}, daemon=True).start()
-    deadline = time.time() + 3
-    while True:
-        try:
-            return socket.create_connection(("127.0.0.1", port), timeout=2)
-        except OSError:
-            if time.time() > deadline:
-                raise
-            time.sleep(0.02)
 
 
 class TestKeepalive(unittest.TestCase):
@@ -182,8 +157,7 @@ class TestKeepalive(unittest.TestCase):
 
     def test_every_accepted_client_gets_keepalive(self):
         with mock.patch("pyredis.resp.networking._enable_keepalive", wraps=_enable_keepalive) as spy:
-            s = start_server_thread(free_port())
-            self.addCleanup(s.close)
+            s = resp_server_thread(self)
             s.sendall(b"*1\r\n$4\r\nPING\r\n")
             self.assertEqual(s.recv(64), b"+PONG\r\n")
         self.assertEqual(spy.call_count, 1)
@@ -192,8 +166,7 @@ class TestKeepalive(unittest.TestCase):
         # Redis logs the error and serves the client anyway
         with mock.patch("pyredis.resp.networking._enable_keepalive", side_effect=OSError("not supported")):
             with mock.patch("builtins.print"):
-                s = start_server_thread(free_port())
-                self.addCleanup(s.close)
+                s = resp_server_thread(self)
                 s.sendall(b"*1\r\n$4\r\nPING\r\n")
                 self.assertEqual(s.recv(64), b"+PONG\r\n")
 

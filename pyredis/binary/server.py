@@ -3,8 +3,12 @@ import socket
 from pyredis.binary.event_loop import run_event_loop
 
 
-def run_server(host: str = "127.0.0.1", port: int = 6379):
-
+def run_server(
+    dir: str = "./temp",
+    dbfilename: str = "dump.rdb",
+    host: str = "127.0.0.1",
+    port: int = 6379,
+):
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 

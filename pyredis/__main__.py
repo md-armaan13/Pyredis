@@ -1,4 +1,5 @@
 import argparse
+import os
 
 
 def main() -> None:
@@ -10,6 +11,9 @@ def main() -> None:
         help="resp: the Redis protocol (default); binary: the book's protocol",
     )
     parser.add_argument("--port", type=int, default=6379)
+    parser.add_argument("--dir", default=os.getcwd())
+    parser.add_argument("--dbfilename", default="dump.rdb")
+
     args = parser.parse_args()
 
     # Import only the server that will run
@@ -20,7 +24,7 @@ def main() -> None:
 
     print(f"Starting {args.protocol} server on port {args.port}")
     try:
-        run_server(port=args.port)
+        run_server(port=args.port, dir=args.dir, dbfilename=args.dbfilename)
     except KeyboardInterrupt:
         print("Server shutting down...")
 
