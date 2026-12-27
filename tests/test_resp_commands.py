@@ -1,5 +1,7 @@
 """Unit tests for pyredis/resp/commands/: dispatch, arity, Redis-style error replies, and the handlers."""
 
+import json
+import os
 import subprocess
 import sys
 import unittest
@@ -376,8 +378,82 @@ class TestTable(unittest.TestCase):
 
     def test_arities_match_redis(self):
         # From COMMAND INFO on redis-server 8.4
-        expected = {"ping": -1, "echo": 2, "get": 2, "set": -3, "config": -2, "config|get": -3}
+        expected = {"ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "config": -2, "config|get": -3}
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
+
+
+class TestKeys(unittest.TestCase):
+    """KEYS pattern: an array of the matching keys, in no particular order."""
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        self.now = 9_000_000
+        patcher = mock.patch("pyredis.resp.db.now_ms", side_effect=lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def keys(self, pattern: bytes) -> list[bytes]:
+        reply = run(b"KEYS", pattern)
+        parsed = try_parse(bytearray(reply))  # an array of bulk strings, like a request
+        self.assertIsNotNone(parsed, reply)
+        self.assertEqual(parsed[1], len(reply), "bytes left over after the array")
+        return sorted(parsed[0])
+
+    def test_the_testers_reply(self):
+        db.db_set(b"foo", b"bar")
+        self.assertEqual(run(b"KEYS", b"*"), b"*1\r\n$3\r\nfoo\r\n")
+
+    def test_empty_database(self):
+        self.assertEqual(run(b"KEYS", b"*"), b"*0\r\n")
+
+    def test_every_key(self):
+        for i in range(100):
+            db.db_set(b"key:%d" % i, b"v")
+        self.assertEqual(self.keys(b"*"), sorted(b"key:%d" % i for i in range(100)))
+
+    def test_matches_redis_for_every_recorded_pattern(self):
+        # Recorded from redis-server 8.4: these keys, then KEYS <pattern> for each pattern
+        with open(os.path.join(ROOT, "tests", "data", "redis-8.4-keys-patterns.json")) as f:
+            recorded = json.load(f)
+        for key in recorded["keys"]:
+            db.db_set(key.encode("latin-1"), b"1")
+        for pattern, expected in recorded["table"].items():
+            with self.subTest(pattern=pattern):
+                self.assertEqual(self.keys(pattern.encode("latin-1")), sorted(k.encode("latin-1") for k in expected))
+
+    def test_lone_star_lists_the_empty_key_but_double_star_does_not(self):
+        # Redis skips matching for exactly "*"; its matcher never matches "*" against ""
+        db.db_set(b"", b"v")
+        db.db_set(b"a", b"v")
+        self.assertEqual(self.keys(b"*"), [b"", b"a"])
+        self.assertEqual(self.keys(b"**"), [b"a"])
+
+    def test_keys_are_returned_byte_for_byte(self):
+        db.db_set(b"\x00\r\n\xff", b"v")
+        self.assertEqual(self.keys(b"*"), [b"\x00\r\n\xff"])
+
+    def test_expired_keys_are_left_out_but_not_deleted(self):
+        # Like Redis's KEYS: active expiry deletes them, not the listing
+        db.db_set(b"gone", b"v", 100)
+        db.db_set(b"later", b"v", 1000)
+        db.db_set(b"kept", b"v")
+        self.now += 100
+        self.assertEqual(self.keys(b"*"), [b"kept", b"later"])
+        self.assertIsNotNone(db.g_map.lookup(b"gone"))
+
+    def test_arity(self):
+        self.assertEqual(run(b"KEYS"), b"-ERR wrong number of arguments for 'keys' command\r\n")
+        self.assertEqual(run(b"KEYS", b"a", b"b"), b"-ERR wrong number of arguments for 'keys' command\r\n")
+
+    def test_listing_changes_nothing(self):
+        db.db_set(b"a", b"1", 500)
+        before = (sorted(db.g_map.keys()), [(i.value, i.ref.key) for i in db.g_heap])
+        self.keys(b"*")
+        self.keys(b"a*")
+        self.assertEqual((sorted(db.g_map.keys()), [(i.value, i.ref.key) for i in db.g_heap]), before)
 
 
 class TestPackageLayout(unittest.TestCase):

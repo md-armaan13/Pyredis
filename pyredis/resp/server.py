@@ -1,9 +1,11 @@
 import os
 import socket
+import sys
 import traceback
 
 from pyredis.resp.event_loop import run_event_loop
 from pyredis.resp.config import g_config
+from pyredis.resp.rdb import RDBError, rdb_load
 
 
 def run_server(
@@ -26,6 +28,14 @@ def run_server(
         g_config[b"dir"] = os.fsencode(dir)
     if dbfilename is not None:
         g_config[b"dbfilename"] = os.fsencode(dbfilename)
+
+    # Like Redis, refuse to start on a file that can't be loaded rather than serve part of it
+    try:
+        loaded = rdb_load(os.path.join(g_config[b"dir"], g_config[b"dbfilename"]))
+    except RDBError as e:
+        print(f"Fatal error loading the DB: {e}. Exiting.", file=sys.stderr)
+        raise SystemExit(1) from e
+    print(f"DB loaded from disk: {loaded} keys")
 
     print(f"Server listening on {host}:{port}")
     run_event_loop(server_socket)

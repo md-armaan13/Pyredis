@@ -478,6 +478,71 @@ class TestRdbStage1Config(RespServerTestCase):
         self.assertEqual(self.config_get(b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$8\r\npear.rdb\r\n")
 
 
+# The CodeCrafters tester's file: version 0011, two metadata pairs, one key, checksum
+CODECRAFTERS_RDB = bytes.fromhex(
+    "524544495330303131"  # REDIS0011
+    "fa0972656469732d76657205372e322e30"  # redis-ver 7.2.0
+    "fa0a72656469732d62697473c040"  # redis-bits 64
+    "fe00fb0100"  # database 0: 1 key, 0 with an expiry
+    "0003666f6f03626172"  # foo = bar
+    "ff" + "00" * 8
+)
+
+
+class TestRdbStage2ReadKey(RespServerTestCase):
+    """RDB persistence, stage jz6: the server loads the tester's RDB file at startup, and
+    KEYS * lists its key. A missing file is an empty database."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="rdbfiles")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def start(self, rdb: bytes | None) -> None:
+        if rdb is not None:
+            with open(os.path.join(self.dir, "dump.rdb"), "wb") as f:
+                f.write(rdb)
+        self.port = free_port()
+        self.proc = launch("--port", str(self.port), "--dir", self.dir, "--dbfilename", "dump.rdb")
+        self.addCleanup(self.stop_server)
+        wait_for_port(self.proc, self.port)
+
+    def call(self, *args: bytes) -> bytes:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(*args))
+        first = recv_line(s)
+        if first.startswith(b"*"):
+            return first + b"".join(read_resp(s) for _ in range(int(first[1:-2])))
+        return first if not first.startswith(b"$") or first.startswith(b"$-") else first + recv_exact(s, int(first[1:-2]) + 2)
+
+    def test_keys_star_like_the_tester(self):
+        self.start(CODECRAFTERS_RDB)
+        self.assertEqual(self.call(b"KEYS", b"*"), b"*1\r\n$3\r\nfoo\r\n")
+
+    def test_the_loaded_value_can_be_read(self):
+        # Stage gc6 sends GET for the key
+        self.start(CODECRAFTERS_RDB)
+        self.assertEqual(self.call(b"GET", b"foo"), b"$3\r\nbar\r\n")
+
+    def test_missing_file_is_an_empty_database(self):
+        self.start(None)
+        self.assertEqual(self.call(b"KEYS", b"*"), b"*0\r\n")
+
+    def test_a_file_written_by_redis(self):
+        with open(os.path.join(os.path.dirname(__file__), "data", "redis-8.4-one-key.rdb"), "rb") as f:
+            self.start(f.read())
+        self.assertEqual(self.call(b"KEYS", b"*"), b"*1\r\n$3\r\nfoo\r\n")
+
+    def test_a_corrupt_file_stops_the_server(self):
+        # Like Redis: refuse to start rather than serve part of the data
+        with open(os.path.join(self.dir, "dump.rdb"), "wb") as f:
+            f.write(CODECRAFTERS_RDB[:-12])
+        proc = launch("--port", str(free_port()), "--dir", self.dir, "--dbfilename", "dump.rdb")
+        out, err = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Fatal error loading the DB", err)
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

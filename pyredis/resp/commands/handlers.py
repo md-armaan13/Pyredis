@@ -8,7 +8,8 @@ from pyredis.resp.commands.errors import (
     wrong_arity,
 )
 from pyredis.resp.config import g_config
-from pyredis.resp.db import db_get, db_set
+from pyredis.resp.db import db_get, db_keys, db_set
+from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import (
     INT64_MAX,
     _encode_array,
@@ -86,6 +87,19 @@ def _set(cmd: list[bytes], data: bytearray) -> None:
 
     db_set(key, value, ttl_ms)
     _encode_simple(data, b"OK")
+
+
+def _keys(cmd: list[bytes], data: bytearray) -> None:
+    # KEYS pattern. The order is the hash table's, as in Redis: clients can't rely on it
+    pattern = cmd[1]
+    if pattern == b"*":
+        keys = db_keys()
+    else:
+        match = compile_pattern(pattern)
+        keys = [key for key in db_keys() if match(key)]
+    _encode_array(data, len(keys))
+    for key in keys:
+        _encode_bulk(data, key)
 
 
 def _config_get(cmd: list[bytes], data: bytearray) -> None:

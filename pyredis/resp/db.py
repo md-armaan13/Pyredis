@@ -90,3 +90,16 @@ def db_del(key: bytes) -> bool:
         entry_set_ttl(node, -1)
         return True
     return False
+
+
+def db_keys() -> list[bytes]:
+    """Every key that hasn't expired, in hash table order. As in Redis's KEYS, an expired key
+    is left out but not deleted here; active expiry deletes it."""
+    now = now_ms()
+    keys = []
+    for key in g_map.keys():
+        node = g_map._get_hnode(key)
+        if node.heap_idx is not None and g_heap[node.heap_idx].value <= now:
+            continue
+        keys.append(key)
+    return keys
