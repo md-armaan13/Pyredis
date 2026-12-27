@@ -10,6 +10,7 @@ import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -448,6 +449,33 @@ class TestStage7Expiry(RespServerTestCase):
         self.assertEqual(cli("GET", "foo"), "bar")
         time.sleep(0.2)
         self.assertEqual(cli("GET", "foo"), "")  # nil prints as an empty line when stdout isn't a terminal
+
+
+class TestRdbStage1Config(RespServerTestCase):
+    """RDB persistence, stage zg5: the tester starts the server with --dir and --dbfilename,
+    then reads both back with CONFIG GET."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="rdbfiles")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.port = free_port()
+        self.proc = launch("--port", str(self.port), "--dir", self.dir, "--dbfilename", "pear.rdb")
+        self.addCleanup(self.stop_server)
+        wait_for_port(self.proc, self.port)
+
+    def config_get(self, name: bytes) -> bytes:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"CONFIG", b"GET", name))
+        header = recv_line(s)
+        return header + b"".join(read_resp(s) for _ in range(int(header[1:-2])))
+
+    def test_config_get_dir_like_the_tester(self):
+        d = self.dir.encode()
+        self.assertEqual(self.config_get(b"dir"), b"*2\r\n$3\r\ndir\r\n$%d\r\n%s\r\n" % (len(d), d))
+
+    def test_config_get_dbfilename(self):
+        self.assertEqual(self.config_get(b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$8\r\npear.rdb\r\n")
 
 
 class TestNoIdleTimeout(RespServerTestCase):

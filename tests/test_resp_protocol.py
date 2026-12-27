@@ -7,6 +7,7 @@ from pyredis.resp.protocol import (
     PROTO_INLINE_MAX_SIZE,
     PROTO_MAX_BULK_LEN,
     ProtocolError,
+    _encode_array,
     _encode_bulk,
     _encode_err,
     _encode_null,
@@ -396,6 +397,69 @@ class TestEncoders(unittest.TestCase):
                 out = bytearray()
                 _encode_bulk(out, value)
                 self.assertEqual(_read_bulk(out, 0), (value, len(out)))
+
+
+class TestEncodeArray(unittest.TestCase):
+    """_encode_array writes only the header *<n>\r\n; the caller appends the n elements
+    with any encoder, including _encode_array itself for arrays inside arrays."""
+
+    def header(self, n: int) -> bytes:
+        out = bytearray()
+        _encode_array(out, n)
+        return bytes(out)
+
+    def test_header_only(self):
+        self.assertEqual(self.header(2), b"*2\r\n")
+
+    def test_empty_array(self):
+        # CONFIG GET with a name that matches nothing
+        self.assertEqual(self.header(0), b"*0\r\n")
+
+    def test_count_with_several_digits(self):
+        # The count is ASCII digits, not raw bytes (bytes(12) would be twelve zero bytes)
+        self.assertEqual(self.header(12), b"*12\r\n")
+        self.assertEqual(self.header(1_000_000), b"*1000000\r\n")
+
+    def test_appends(self):
+        out = bytearray(b"before")
+        _encode_array(out, 1)
+        self.assertEqual(out, b"before*1\r\n")
+
+    def test_config_get_reply_matches_redis(self):
+        # Recorded from redis-server 8.4: CONFIG GET dir
+        out = bytearray()
+        _encode_array(out, 2)
+        _encode_bulk(out, b"dir")
+        _encode_bulk(out, b"/opt/homebrew/var/db/redis")
+        self.assertEqual(out, b"*2\r\n$3\r\ndir\r\n$26\r\n/opt/homebrew/var/db/redis\r\n")
+
+    def test_elements_of_different_kinds(self):
+        # Recorded from redis-server 8.4: MULTI, PING, GET <missing key>, EXEC
+        out = bytearray()
+        _encode_array(out, 2)
+        _encode_simple(out, b"PONG")
+        _encode_null(out)
+        self.assertEqual(out, b"*2\r\n+PONG\r\n$-1\r\n")
+
+    def test_arrays_inside_arrays(self):
+        # XRANGE's shape: entries, each [id, [field, value, ...]]
+        out = bytearray()
+        _encode_array(out, 1)
+        _encode_array(out, 2)
+        _encode_bulk(out, b"1-0")
+        _encode_array(out, 2)
+        _encode_bulk(out, b"f")
+        _encode_bulk(out, b"v")
+        self.assertEqual(out, b"*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n")
+
+    def test_parser_reads_back_an_array_of_bulk_strings(self):
+        # The encoder is the mirror of try_parse: requests are arrays of bulk strings
+        items = [b"CONFIG", b"GET", b"", b"\r\n", bytes(range(256))]
+        out = bytearray()
+        _encode_array(out, len(items))
+        for item in items:
+            _encode_bulk(out, item)
+        self.assertEqual(try_parse(out), (items, len(out)))
 
 
 class TestParseInt(unittest.TestCase):

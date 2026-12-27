@@ -26,6 +26,9 @@ def _encode_null(data: bytearray) -> None:
     """Append a RESP null bulk string: $-1\r\n (a missing value, not an empty one)."""
     data.extend(b"$-1\r\n")
 
+def _encode_array(data: bytearray, n: int) -> None:
+    """Append a RESP array header: *<n>\r\n."""
+    data.extend(b"*" + str(n).encode() + b"\r\n")
 
 def _parse_int(b: bytes) -> Optional[int]:
     """A strict int64, as Redis's string2ll reads it; None if b isn't one.

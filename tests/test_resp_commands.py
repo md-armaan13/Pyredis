@@ -1,10 +1,16 @@
-"""Unit tests for pyredis/resp/commands.py: dispatch, arity, and Redis-style error replies."""
+"""Unit tests for pyredis/resp/commands/: dispatch, arity, Redis-style error replies, and the handlers."""
 
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
-from pyredis.resp import db
+from pyredis.resp import config, db
 from pyredis.resp.commands import process_command
+from pyredis.resp.commands.handlers import _config_get
+from pyredis.resp.commands.table import COMMANDS
+from pyredis.resp.protocol import try_parse
+from tests.helpers import ROOT
 
 
 def run(*args: bytes) -> bytes:
@@ -241,6 +247,155 @@ class TestSetOptions(unittest.TestCase):
 
     def test_largest_ex_that_still_fits(self):
         self.assertEqual(run(b"SET", b"k", b"v", b"EX", b"%d" % ((2**63 - 1) // 1000)), b"+OK\r\n")
+
+
+class TestConfigGet(unittest.TestCase):
+    """CONFIG GET <name> [<name> ...]: a flat array of name, value pairs. Expected replies
+    were recorded from redis-server 8.4."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/tmp/redis-files", b"dbfilename": b"dump.rdb"}))
+
+    def get(self, *names: bytes) -> bytes:
+        out = bytearray()
+        _config_get([b"CONFIG", b"GET", *names], out)
+        return bytes(out)
+
+    def test_dir(self):
+        self.assertEqual(self.get(b"dir"), b"*2\r\n$3\r\ndir\r\n$16\r\n/tmp/redis-files\r\n")
+
+    def test_dbfilename(self):
+        self.assertEqual(self.get(b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$8\r\ndump.rdb\r\n")
+
+    def test_unknown_name_is_an_empty_array_not_an_error(self):
+        self.assertEqual(self.get(b"nothing"), b"*0\r\n")
+
+    def test_names_are_case_insensitive_and_echoed_as_sent(self):
+        self.assertEqual(self.get(b"DbFileName"), b"*2\r\n$10\r\nDbFileName\r\n$8\r\ndump.rdb\r\n")
+
+    def test_a_name_asked_twice_is_counted_once_and_the_first_spelling_wins(self):
+        self.assertEqual(self.get(b"dir", b"dir"), self.get(b"dir"))
+        self.assertEqual(self.get(b"DIR", b"dir"), b"*2\r\n$3\r\nDIR\r\n$16\r\n/tmp/redis-files\r\n")
+
+    def test_several_names_in_the_order_asked_unknown_ones_skipped(self):
+        # Redis's order follows its hash table; clients can't rely on it, so request order is fine
+        self.assertEqual(
+            self.get(b"dbfilename", b"nothing", b"dir"),
+            b"*4\r\n$10\r\ndbfilename\r\n$8\r\ndump.rdb\r\n$3\r\ndir\r\n$16\r\n/tmp/redis-files\r\n",
+        )
+
+    def test_the_header_counts_every_element(self):
+        # The reply is an array of bulk strings, the same shape as a request, so try_parse can
+        # check it: a header that doesn't match the elements leaves bytes over (or waits for more)
+        for names in [(b"dir",), (b"dir", b"dbfilename"), (b"DIR", b"x", b"dir", b"DbFileName"), ()]:
+            with self.subTest(names=names):
+                reply = self.get(*names)
+                parsed = try_parse(bytearray(reply))
+                self.assertIsNotNone(parsed, "the header promises more elements than were written")
+                self.assertEqual(parsed[1], len(reply), "bytes left over after the array")
+
+    def test_values_are_bulk_strings_whatever_their_bytes(self):
+        # A path may hold spaces, CR/LF or bytes that aren't UTF-8; a simple string would break
+        path = b"/tmp/a b\r\n+OK\xe9"
+        config.g_config[b"dir"] = path
+        self.assertEqual(self.get(b"dir"), b"*2\r\n$3\r\ndir\r\n$%d\r\n%s\r\n" % (len(path), path))
+
+    def test_reading_does_not_change_the_config(self):
+        before = dict(config.g_config)
+        self.get(b"DIR", b"nothing", b"DbFileName")
+        self.assertEqual(config.g_config, before)
+
+
+class TestConfigDispatch(unittest.TestCase):
+    """CONFIG is a container: process_command goes one level down to its subcommand, as Redis's
+    lookupCommand does. Expected replies were recorded from redis-server 8.4."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/tmp/redis-files", b"dbfilename": b"dump.rdb"}))
+
+    def test_config_get_reaches_its_handler(self):
+        self.assertEqual(run(b"CONFIG", b"GET", b"dir"), b"*2\r\n$3\r\ndir\r\n$16\r\n/tmp/redis-files\r\n")
+
+    def test_command_and_subcommand_are_case_insensitive(self):
+        for words in [(b"config", b"get"), (b"Config", b"Get"), (b"CONFIG", b"gEt")]:
+            with self.subTest(words=words):
+                self.assertEqual(run(*words, b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$8\r\ndump.rdb\r\n")
+
+    def test_container_alone_is_its_own_arity_error(self):
+        self.assertEqual(run(b"config"), b"-ERR wrong number of arguments for 'config' command\r\n")
+
+    def test_subcommand_arity_error_uses_the_full_name_from_the_table(self):
+        # Lowercase "config|get" however the client typed it
+        for words in [(b"CONFIG", b"GET"), (b"CONFIG", b"Get"), (b"config", b"get")]:
+            with self.subTest(words=words):
+                self.assertEqual(run(*words), b"-ERR wrong number of arguments for 'config|get' command\r\n")
+
+    def test_unknown_subcommand_quotes_the_word_as_sent(self):
+        self.assertEqual(run(b"config", b"foo"), b"-ERR unknown subcommand 'foo'. Try CONFIG HELP.\r\n")
+        self.assertEqual(run(b"Config", b"FOO", b"bar"), b"-ERR unknown subcommand 'FOO'. Try CONFIG HELP.\r\n")
+
+    def test_unknown_subcommand_is_cut_to_128_bytes(self):
+        self.assertEqual(run(b"CONFIG", b"x" * 200), b"-ERR unknown subcommand '" + b"x" * 128 + b"'. Try CONFIG HELP.\r\n")
+
+    def test_unknown_subcommand_newlines_become_spaces(self):
+        self.assertEqual(run(b"CONFIG", b"a\r\nb"), b"-ERR unknown subcommand 'a  b'. Try CONFIG HELP.\r\n")
+
+    def test_words_after_an_ordinary_command_are_not_subcommands(self):
+        # Only a container looks one level down: GET's argument is a key, even one named "get"
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.assertEqual(run(b"GET", b"get"), b"$-1\r\n")
+
+
+class TestTable(unittest.TestCase):
+    """The table is data, so a typo in it is a bug no handler test would point at."""
+
+    def entries(self):
+        for key, command in COMMANDS.items():
+            yield key.decode(), command
+            for sub_key, sub in (command.subcommands or {}).items():
+                yield f"{key.decode()}|{sub_key.decode()}", sub
+
+    def test_names_are_lowercase_and_match_their_keys(self):
+        # The name goes into arity errors; the key is what a lowercased request is looked up by
+        for full_name, command in self.entries():
+            with self.subTest(command=full_name):
+                self.assertEqual(command.name, full_name)
+                self.assertEqual(command.name, command.name.lower())
+
+    def test_every_entry_has_a_handler_or_subcommands(self):
+        for full_name, command in self.entries():
+            with self.subTest(command=full_name):
+                if command.subcommands is None:
+                    self.assertTrue(callable(command.handler))
+                else:
+                    # A container: its own handler is never called, and its arity demands a subcommand
+                    self.assertIsNone(command.handler)
+                    self.assertEqual(command.arity, -2)
+                self.assertNotEqual(command.arity, 0, "arity 0 matches no request")
+
+    def test_arities_match_redis(self):
+        # From COMMAND INFO on redis-server 8.4
+        expected = {"ping": -1, "echo": 2, "get": 2, "set": -3, "config": -2, "config|get": -3}
+        self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
+
+
+class TestPackageLayout(unittest.TestCase):
+    """Imports run one way: dispatch -> table -> handlers -> errors. A module importing one
+    before it would be a circular import, and which module loads first decides whether a
+    cycle breaks, so each one is imported first in a fresh interpreter."""
+
+    def test_every_module_imports_on_its_own(self):
+        for module in ("errors", "handlers", "table", "dispatch", ""):
+            name = "pyredis.resp.commands" + (f".{module}" if module else "")
+            with self.subTest(module=name):
+                r = subprocess.run([sys.executable, "-c", f"import {name}"], cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_package_exports_process_command(self):
+        import pyredis.resp.commands as package
+        from pyredis.resp.commands import dispatch
+        self.assertIs(package.process_command, dispatch.process_command)
 
 
 if __name__ == "__main__":
