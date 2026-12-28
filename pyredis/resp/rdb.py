@@ -1,18 +1,22 @@
-"""Loading an RDB file at startup, like Redis's rdbLoad (rdb.c).
+"""RDB files, as in Redis's rdb.c: loading one at startup (rdbLoad) and saving the keyspace
+to one (rdbSave).
 
 The file is a header ("REDIS" and a 4-digit version), then records that each start with one
 byte: an opcode (FA metadata, FE database, FB size hints, FC/FD expiry, FF end) or the type
-of a key-value pair. Only string values are supported.
+of a key-value pair, and an 8-byte CRC64 checksum at the end. Only string values are supported.
 """
 
+import contextlib
+import errno
 import os
 import struct
 import time
 from dataclasses import dataclass
 
-from pyredis.resp.db import db_set
+from pyredis.resp.db import db_items, db_set
+from pyredis.resp.protocol import _parse_int
 
-RDB_VERSION = 12  # the newest format this loader reads (Redis 7.4 to 8.x write 12)
+RDB_VERSION = 12  # the version saved, and the newest one loaded (Redis 7.4 to 8.x write 12)
 
 # Opcodes, as in Redis's rdb.h
 RDB_OPCODE_IDLE = 0xF8  # LRU idle time of the next key
@@ -167,7 +171,15 @@ def rdb_parse(data: bytes) -> list[RdbEntry]:
         kind = _byte(data, pos)
         pos += 1
         if kind == RDB_OPCODE_EOF:
-            return entries  # the checksum after it isn't verified
+            if version >= 5:  # since Redis 2.6, a CRC64 of every byte up to here follows
+                raw, _ = _take(data, pos, 8)
+                stored = struct.unpack("<Q", raw)[0]
+                # 0 means the file was saved with rdbchecksum no: Redis skips the check
+                if stored != 0:
+                    computed = crc64(data[:pos])
+                    if stored != computed:
+                        raise RDBError(f"wrong RDB checksum expected: ({computed:x}) got ({stored:x})")
+            return entries
         if kind == RDB_OPCODE_AUX:
             _, pos = _read_string(data, pos)  # name: redis-ver, ctime, ...
             _, pos = _read_string(data, pos)  # value
@@ -228,3 +240,148 @@ def rdb_load(path: bytes) -> int:
             continue
         loaded += 1
     return loaded
+
+# Reflected means bits are taken lowest first, so the table is built from the bit-reversed form
+_CRC64_POLY_REVERSED = 0x95AC9329AC4BC9B5
+
+
+def _crc64_table() -> list[int]:
+    table = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = (crc >> 1) ^ _CRC64_POLY_REVERSED if crc & 1 else crc >> 1
+        table.append(crc)
+    return table
+
+
+_CRC64_TABLE = _crc64_table()
+
+
+def crc64(data: bytes, crc: int = 0) -> int:
+    """The checksum Redis stores after FF. crc64(b"123456789") == 0xE9C6D914C4B8D9CA."""
+    table = _CRC64_TABLE
+    for b in data:
+        crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc
+
+
+def _write_length(out: bytearray, n: int) -> None:
+    """Size encoding in its smallest form (rdbSaveLen): the reverse of _read_length."""
+    if n < 1 << 6:
+        out.append(n)
+    elif n < 1 << 14:
+        out += bytes([0x40 | (n >> 8), n & 0xFF])
+    elif n <= 0xFFFFFFFF:
+        out.append(0x80)
+        out += struct.pack(">I", n)
+    else:
+        out.append(0x81)
+        out += struct.pack(">Q", n)
+
+
+def _write_string(out: bytearray, s: bytes) -> None:
+    """String encoding, chosen the way Redis's rdbSaveRawString chooses it: a canonical
+    integer that fits in 32 bits is stored as one (C0, C1 or C2), anything else as a length
+    and the bytes. Strings aren't LZF-compressed: Redis does the same with rdbcompression no."""
+    if len(s) <= 11:  # the longest 32-bit integer, "-2147483648", has 11 characters
+        n = _parse_int(s)  # Redis's string2ll rules: "007", "+1" and "-0" stay text
+        if n is not None:
+            if -(1 << 7) <= n < 1 << 7:
+                out.append(0xC0 | RDB_ENC_INT8)
+                out += struct.pack("<b", n)
+                return
+            if -(1 << 15) <= n < 1 << 15:
+                out.append(0xC0 | RDB_ENC_INT16)
+                out += struct.pack("<h", n)
+                return
+            if -(1 << 31) <= n < 1 << 31:
+                out.append(0xC0 | RDB_ENC_INT32)
+                out += struct.pack("<i", n)
+                return
+    _write_length(out, len(s))
+    out += s
+
+
+def rdb_dump() -> bytes:
+    """The keyspace as an RDB file (rdbSaveRio): header, metadata, database 0, FF, checksum.
+
+    A TTL is stored as the Unix time in ms when the key expires (FC), as Redis stores it, so
+    it means the same thing to whoever loads the file later. Keys that have already expired
+    are left out. An empty keyspace has no database section, as in Redis.
+    """
+    items = db_items()  # (key, value, ms left or None), read with one clock reading
+    unix_now = _unix_time_ms()
+
+    out = bytearray(b"REDIS%04d" % RDB_VERSION)
+    for name, value in (
+        (b"redis-bits", b"%d" % (struct.calcsize("P") * 8)),
+        (b"ctime", b"%d" % (unix_now // 1000)),
+        (b"aof-base", b"0"),
+    ):
+        out.append(RDB_OPCODE_AUX)
+        _write_string(out, name)
+        _write_string(out, value)
+
+    if items:
+        out.append(RDB_OPCODE_SELECTDB)
+        _write_length(out, 0)
+        out.append(RDB_OPCODE_RESIZEDB)
+        _write_length(out, len(items))
+        _write_length(out, sum(1 for _, _, ttl in items if ttl is not None))
+        for key, value, ttl in items:
+            if ttl is not None:
+                out.append(RDB_OPCODE_EXPIRETIME_MS)
+                out += struct.pack("<q", unix_now + ttl)
+            out.append(RDB_TYPE_STRING)
+            _write_string(out, key)
+            _write_string(out, value)
+
+    out.append(RDB_OPCODE_EOF)
+    out += struct.pack("<Q", crc64(out))  # over every byte before it, FF included
+    return bytes(out)
+
+
+g_lastsave = int(time.time())  # Unix time of the last successful save; startup counts as one
+
+
+def rdb_lastsave() -> int:
+    return g_lastsave
+
+
+def _fsync_dir(directory: bytes) -> None:
+    # Make the rename itself survive a crash (Redis's fsyncFileDir). Some filesystems
+    # can't fsync a directory; Redis ignores those two errors
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in (errno.EBADF, errno.EINVAL):
+            raise
+    finally:
+        os.close(fd)
+
+
+def rdb_save(path: bytes) -> None:
+    """Save the keyspace to path the way Redis's rdbSave does: into temp-<pid>.rdb in the
+    same directory, flushed to the disk, then renamed over path. A rename is atomic, so a
+    crash at any moment leaves the old file or the new one, never half of one.
+
+    Raises RDBError, leaving no temporary file behind, if the file can't be written.
+    """
+    global g_lastsave
+    directory = os.path.dirname(path) or b"."
+    tmp = os.path.join(directory, b"temp-%d.rdb" % os.getpid())
+    data = rdb_dump()
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(directory)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise RDBError(f"can't save to {os.fsdecode(path)}: {e.strerror}") from e
+    g_lastsave = int(time.time())

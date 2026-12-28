@@ -4,10 +4,12 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from unittest import mock
 
-from pyredis.resp import config, db
+from pyredis.resp import config, db, rdb
 from pyredis.resp.commands import process_command
 from pyredis.resp.commands.handlers import _config_get
 from pyredis.resp.commands.table import COMMANDS
@@ -378,7 +380,10 @@ class TestTable(unittest.TestCase):
 
     def test_arities_match_redis(self):
         # From COMMAND INFO on redis-server 8.4
-        expected = {"ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "config": -2, "config|get": -3}
+        expected = {
+            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1,
+            "config": -2, "config|get": -3,
+        }
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
 
 
@@ -454,6 +459,54 @@ class TestKeys(unittest.TestCase):
         self.keys(b"*")
         self.keys(b"a*")
         self.assertEqual((sorted(db.g_map.keys()), [(i.value, i.ref.key) for i in db.g_heap]), before)
+
+
+class TestSave(unittest.TestCase):
+    """SAVE writes the snapshot to dir/dbfilename; LASTSAVE says when the last one succeeded."""
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.enterContext(mock.patch.dict(config.g_config, {b"dir": os.fsencode(self.dir), b"dbfilename": b"snap.rdb"}))
+        self.enterContext(mock.patch.object(rdb, "g_lastsave", 1000))
+
+    def test_save_writes_the_file(self):
+        db.db_set(b"foo", b"bar")
+        self.assertEqual(run(b"SAVE"), b"+OK\r\n")
+        with open(os.path.join(self.dir, "snap.rdb"), "rb") as f:
+            self.assertEqual([(e.key, e.value) for e in rdb.rdb_parse(f.read())], [(b"foo", b"bar")])
+
+    def test_a_failed_save_replies_err_like_redis(self):
+        # Redis logs the reason and sends the client only "-ERR"
+        config.g_config[b"dir"] = os.fsencode(os.path.join(self.dir, "missing"))
+        with mock.patch("builtins.print") as log:
+            self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
+        self.assertIn("Failed saving the DB", log.call_args.args[0])
+
+    def test_lastsave_before_any_save(self):
+        self.assertEqual(run(b"LASTSAVE"), b":1000\r\n")
+
+    def test_lastsave_after_a_save(self):
+        before = int(time.time())
+        run(b"SAVE")
+        reply = run(b"LASTSAVE")
+        self.assertRegex(reply, rb"^:\d+\r\n$")
+        self.assertGreaterEqual(int(reply[1:-2]), before)
+
+    def test_lastsave_is_unchanged_by_a_failed_save(self):
+        config.g_config[b"dir"] = os.fsencode(os.path.join(self.dir, "missing"))
+        with mock.patch("builtins.print"):
+            run(b"SAVE")
+        self.assertEqual(run(b"LASTSAVE"), b":1000\r\n")
+
+    def test_arity(self):
+        self.assertEqual(run(b"SAVE", b"x"), b"-ERR wrong number of arguments for 'save' command\r\n")
+        self.assertEqual(run(b"LASTSAVE", b"x"), b"-ERR wrong number of arguments for 'lastsave' command\r\n")
 
 
 class TestPackageLayout(unittest.TestCase):

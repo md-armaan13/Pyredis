@@ -1,4 +1,5 @@
-"""Unit tests for pyredis/resp/rdb.py: reading RDB files (CodeCrafters RDB stages 2-6).
+"""Unit tests for pyredis/resp/rdb.py: reading RDB files (CodeCrafters RDB stages 2-6) and
+saving the keyspace to one (SAVE).
 
 data/redis-8.4-*.rdb (next to this file) were written by a real redis-server 8.4 (SET ..., then SAVE):
   one-key   SET foo bar
@@ -8,22 +9,31 @@ data/redis-8.4-*.rdb (next to this file) were written by a real redis-server 8.4
 
 import os
 import random
+import shutil
+import socket
 import struct
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
-from pyredis.resp import db
+from pyredis.resp import db, rdb as rdb_module
 from pyredis.resp.rdb import (
     RDBError,
     RdbEntry,
     _lzf_decompress,
     _read_length,
     _read_string,
+    _write_length,
+    _write_string,
+    crc64,
+    rdb_dump,
     rdb_load,
     rdb_parse,
+    rdb_save,
 )
-from tests.helpers import ROOT
+from tests.helpers import ROOT, free_port
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 
@@ -227,10 +237,77 @@ class TestParse(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertEqual(len(rdb_parse(rdb(db0(pair(b"a", b"1")), version=version))), 1)
 
-    def test_checksum_is_not_verified(self):
-        data = rdb(db0(pair(b"a", b"1")))
-        self.assertEqual(len(rdb_parse(data[:-8] + b"\x12" * 8)), 1)
-        self.assertEqual(len(rdb_parse(data[:-8])), 1)  # or missing
+
+
+class TestChecksum(unittest.TestCase):
+    """At FF, a file of version 5 or later carries a CRC64 of every byte before the checksum,
+    little-endian. Checked the way Redis's rdbLoadRioWithLoadingCtx checks it."""
+
+    def with_checksum(self, data: bytes) -> bytes:
+        # Replace the 8 bytes after FF with the real checksum, as Redis and the tester write it
+        return data[:-8] + struct.pack("<Q", crc64(data[:-8]))
+
+    def test_redis_files_pass(self):
+        for name in ("redis-8.4-one-key.rdb", "redis-8.4-strings.rdb"):
+            with self.subTest(name):
+                self.assertTrue(rdb_parse(read_fixture(name)))
+
+    def test_a_correct_checksum_passes(self):
+        data = self.with_checksum(rdb(db0(pair(b"foo", b"bar"))))
+        self.assertEqual(rdb_parse(data), [RdbEntry(0, b"foo", b"bar", None)])
+
+    def test_a_wrong_checksum_is_rejected(self):
+        data = self.with_checksum(rdb(db0(pair(b"foo", b"bar"))))
+        bad = data[:-1] + bytes([data[-1] ^ 0x01])
+        with self.assertRaisesRegex(RDBError, "wrong RDB checksum"):
+            rdb_parse(bad)
+
+    def test_a_changed_byte_that_still_parses_is_caught(self):
+        # "bar" becomes "baz": every length and opcode still makes sense, only the checksum knows
+        data = read_fixture("redis-8.4-one-key.rdb")
+        damaged = data.replace(b"\x03bar", b"\x03baz")
+        self.assertNotEqual(damaged, data)
+        with self.assertRaisesRegex(RDBError, "wrong RDB checksum"):
+            rdb_parse(damaged)
+
+    def test_the_message_names_both_values_like_redis(self):
+        data = self.with_checksum(rdb(db0(pair(b"foo", b"bar"))))
+        computed = crc64(data[:-8])
+        bad = data[:-8] + struct.pack("<Q", 0x1234)
+        with self.assertRaisesRegex(RDBError, rf"expected: \({computed:x}\) got \(1234\)"):
+            rdb_parse(bad)
+
+    def test_the_checksum_is_little_endian(self):
+        data = self.with_checksum(rdb(db0(pair(b"foo", b"bar"))))
+        big_endian = data[:-8] + struct.pack(">Q", crc64(data[:-8]))
+        with self.assertRaises(RDBError):
+            rdb_parse(big_endian)
+
+    def test_zero_means_saved_without_a_checksum(self):
+        # Redis with rdbchecksum no writes 0, and loading skips the check
+        self.assertEqual(len(rdb_parse(rdb(db0(pair(b"foo", b"bar"))))), 1)
+
+    def test_a_missing_checksum_is_an_error(self):
+        data = rdb(db0(pair(b"foo", b"bar")))
+        for cut in (8, 1):
+            with self.subTest(cut=cut):
+                with self.assertRaises(RDBError):
+                    rdb_parse(data[:-cut])
+
+    def test_versions_before_5_have_no_checksum(self):
+        data = rdb(db0(pair(b"foo", b"bar")), version=b"0004")[:-8]  # ends right after FF
+        self.assertEqual(len(rdb_parse(data)), 1)
+
+    def test_files_we_save_pass(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        for key, value in STRINGS.items():
+            db.db_set(key, value)
+        data = rdb_dump()
+        self.assertNotEqual(data[-8:], bytes(8))
+        self.assertEqual(len(rdb_parse(data)), len(STRINGS))
 
     def test_rejected_files(self):
         good = rdb(db0(pair(b"foo", b"bar")))
@@ -335,6 +412,334 @@ class TestLoad(unittest.TestCase):
         with self.assertRaises(RDBError):
             rdb_load(self.write(data))
         self.assertEqual(db.g_map.size(), 0)
+
+
+# Saving
+
+
+def write_length(n: int) -> bytes:
+    out = bytearray()
+    _write_length(out, n)
+    return bytes(out)
+
+
+def write_string(s: bytes) -> bytes:
+    out = bytearray()
+    _write_string(out, s)
+    return bytes(out)
+
+
+class TestCrc64(unittest.TestCase):
+    def test_redis_test_value(self):
+        # The check value in Redis's crc64.c
+        self.assertEqual(crc64(b"123456789"), 0xE9C6D914C4B8D9CA)
+
+    def test_empty(self):
+        self.assertEqual(crc64(b""), 0)
+
+    def test_matches_the_checksums_redis_wrote(self):
+        # The last 8 bytes of a Redis file are the CRC64 of everything before them, little-endian
+        for name in ("redis-8.4-one-key.rdb", "redis-8.4-strings.rdb"):
+            with self.subTest(name):
+                data = read_fixture(name)
+                self.assertEqual(crc64(data[:-8]), struct.unpack("<Q", data[-8:])[0])
+
+    def test_can_be_computed_in_pieces(self):
+        data = read_fixture("redis-8.4-strings.rdb")
+        self.assertEqual(crc64(data[1000:], crc64(data[:1000])), crc64(data))
+
+
+class TestWriteLength(unittest.TestCase):
+    """The smallest size encoding, as Redis's rdbSaveLen writes it."""
+
+    def test_boundaries(self):
+        for n, expected in [
+            (0, "00"), (63, "3f"),
+            (64, "40 40"), (700, "42 bc"), (16383, "7f ff"),
+            (16384, "80 00 00 40 00"), (17000, "80 00 00 42 68"), (2**32 - 1, "80 ff ff ff ff"),
+            (2**32, "81 00 00 00 01 00 00 00 00"),
+        ]:
+            with self.subTest(n=n):
+                self.assertEqual(write_length(n).hex(" "), expected)
+
+    def test_read_length_undoes_it(self):
+        for n in [0, 1, 63, 64, 255, 256, 16383, 16384, 65535, 2**31, 2**32 - 1, 2**32, 2**64 - 1]:
+            with self.subTest(n=n):
+                data = write_length(n)
+                self.assertEqual(_read_length(data, 0), (n, len(data)))
+
+    def test_appends(self):
+        out = bytearray(b"before")
+        _write_length(out, 3)
+        self.assertEqual(out, b"before\x03")
+
+
+class TestWriteString(unittest.TestCase):
+    """The encoding Redis's rdbSaveRawString picks: a 32-bit integer if the string is one."""
+
+    def test_integers_in_the_smallest_form(self):
+        for s, expected in [
+            (b"0", "c0 00"), (b"123", "c0 7b"), (b"-1", "c0 ff"), (b"127", "c0 7f"), (b"-128", "c0 80"),
+            (b"128", "c1 80 00"), (b"12345", "c1 39 30"), (b"-32768", "c1 00 80"),
+            (b"32768", "c2 00 80 00 00"), (b"1234567", "c2 87 d6 12 00"),
+            (b"2147483647", "c2 ff ff ff 7f"), (b"-2147483648", "c2 00 00 00 80"),
+        ]:
+            with self.subTest(s=s):
+                self.assertEqual(write_string(s).hex(" "), expected)
+
+    def test_non_canonical_numbers_stay_text(self):
+        # Redis's string2ll rules: these don't read back to the same string as an integer
+        for s in [b"007", b"+1", b"-0", b" 1", b"1 ", b"1_000", b"1.5", b"0x10", b"", b"-"]:
+            with self.subTest(s=s):
+                self.assertEqual(write_string(s), bytes([len(s)]) + s)
+
+    def test_numbers_beyond_32_bits_stay_text(self):
+        for s in [b"2147483648", b"-2147483649", b"99999999999"]:
+            with self.subTest(s=s):
+                self.assertEqual(write_string(s), bytes([len(s)]) + s)
+
+    def test_read_string_undoes_it(self):
+        for s in [b"", b"foo", b"123", b"-2147483648", b"007", b"\x00\r\n\xff", b"x" * 64, b"y" * 17000]:
+            with self.subTest(s=s[:20]):
+                data = write_string(s)
+                self.assertEqual(_read_string(data, 0), (s, len(data)))
+
+    def test_same_bytes_as_redis(self):
+        # Every key Redis didn't compress appears in its file exactly as we'd write it
+        data = read_fixture("redis-8.4-strings.rdb")
+        for key, value in STRINGS.items():
+            if key in (b"lzf", b"k" * 100):
+                continue  # Redis compressed these; we don't compress
+            with self.subTest(key=key[:12]):
+                self.assertIn(b"\x00" + write_string(key) + write_string(value), data)
+
+
+class SaveTestCase(unittest.TestCase):
+    """A fake keyspace clock and a fake Unix clock, so TTLs in the file are predictable."""
+
+    NOW_UNIX_MS = 1_800_000_000_123
+    NOW_MONOTONIC_MS = 5_000_000
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        self.now = self.NOW_MONOTONIC_MS
+        for target, fake in (
+            ("pyredis.resp.rdb._unix_time_ms", lambda: self.NOW_UNIX_MS),
+            ("pyredis.resp.db.now_ms", lambda: self.now),
+        ):
+            patcher = mock.patch(target, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
+class TestDump(SaveTestCase):
+    def test_empty_keyspace(self):
+        # Header, the metadata, no database section, the end and the checksum
+        body = (
+            b"REDIS0012"
+            + b"\xfa\x0aredis-bits\xc0\x40"
+            + b"\xfa\x05ctime\xc2" + struct.pack("<i", self.NOW_UNIX_MS // 1000)
+            + b"\xfa\x08aof-base\xc0\x00"
+            + b"\xff"
+        )
+        self.assertEqual(rdb_dump(), body + struct.pack("<Q", crc64(body)))
+
+    def test_one_key(self):
+        db.db_set(b"foo", b"bar")
+        data = rdb_dump()
+        self.assertIn(b"\xfe\x00\xfb\x01\x00\x00\x03foo\x03bar\xff", data)
+
+    def test_the_checksum_covers_everything_before_it(self):
+        db.db_set(b"foo", b"bar")
+        data = rdb_dump()
+        self.assertEqual(struct.unpack("<Q", data[-8:])[0], crc64(data[:-8]))
+
+    def test_the_loader_reads_back_every_key(self):
+        for key, value in STRINGS.items():
+            db.db_set(key, value)
+        self.assertEqual({e.key: e.value for e in rdb_parse(rdb_dump())}, STRINGS)
+        self.assertTrue(all(e.db == 0 and e.expire_ms is None for e in rdb_parse(rdb_dump())))
+
+    def test_a_ttl_becomes_the_unix_time_the_key_expires(self):
+        db.db_set(b"k", b"v", 1500)
+        self.now += 400  # 1100 ms left when the file is written
+        data = rdb_dump()
+        self.assertIn(b"\xfc" + struct.pack("<q", self.NOW_UNIX_MS + 1100) + b"\x00\x01k\x01v", data)
+        self.assertEqual(rdb_parse(data), [RdbEntry(0, b"k", b"v", self.NOW_UNIX_MS + 1100)])
+
+    def test_size_hints_count_keys_and_keys_with_a_ttl(self):
+        db.db_set(b"a", b"1")
+        db.db_set(b"b", b"2", 1000)
+        db.db_set(b"c", b"3", 2000)
+        self.assertIn(b"\xfe\x00\xfb\x03\x02", rdb_dump())
+
+    def test_expired_keys_are_left_out(self):
+        db.db_set(b"gone", b"v", 100)
+        db.db_set(b"kept", b"v", 1000)
+        self.now += 100
+        data = rdb_dump()
+        self.assertEqual([e.key for e in rdb_parse(data)], [b"kept"])
+        self.assertIn(b"\xfb\x01\x01", data)
+
+    def test_only_expired_keys_is_an_empty_file(self):
+        db.db_set(b"gone", b"v", 100)
+        self.now += 100
+        self.assertNotIn(b"\xfe", rdb_dump()[:-8])
+
+    def test_saving_changes_nothing(self):
+        db.db_set(b"a", b"1", 500)
+        db.db_set(b"b", b"2")
+        before = (sorted(db.g_map.keys()), [(i.value, i.ref.key) for i in db.g_heap])
+        rdb_dump()
+        self.assertEqual((sorted(db.g_map.keys()), [(i.value, i.ref.key) for i in db.g_heap]), before)
+
+    def test_save_then_load_gives_the_same_keyspace(self):
+        for key, value in STRINGS.items():
+            db.db_set(key, value)
+        db.db_set(b"ttl", b"v", 60_000)
+        data = rdb_dump()
+        db.g_map.clear()
+        db.g_heap.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "dump.rdb")
+            with open(path, "wb") as f:
+                f.write(data)
+            self.assertEqual(rdb_load(os.fsencode(path)), len(STRINGS) + 1)
+        for key, value in STRINGS.items():
+            self.assertEqual(db.db_get(key), value)
+        node = db.g_map._get_hnode(b"ttl")
+        self.assertEqual(db.g_heap[node.heap_idx].value, self.now + 60_000)
+
+
+class TestSave(SaveTestCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.path = os.fsencode(os.path.join(self.dir, "dump.rdb"))
+        self.enterContext(mock.patch.object(rdb_module, "g_lastsave", 1000))
+
+    def test_writes_the_dump(self):
+        db.db_set(b"foo", b"bar")
+        rdb_save(self.path)
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), rdb_dump())
+        self.assertEqual(os.listdir(self.dir), ["dump.rdb"])
+
+    def test_writes_a_temp_file_in_the_same_directory_then_renames_it(self):
+        # A rename is atomic only within one filesystem, so the temp file sits next to the target
+        with mock.patch("pyredis.resp.rdb.os.replace", wraps=os.replace) as replace:
+            rdb_save(self.path)
+        src, dst = replace.call_args.args
+        self.assertEqual(dst, self.path)
+        self.assertEqual(src, os.fsencode(os.path.join(self.dir, f"temp-{os.getpid()}.rdb")))
+
+    def test_the_file_and_its_directory_are_flushed_to_disk(self):
+        with mock.patch("pyredis.resp.rdb.os.fsync", wraps=os.fsync) as fsync:
+            rdb_save(self.path)
+        self.assertEqual(fsync.call_count, 2)
+
+    def test_replaces_an_existing_file(self):
+        with open(self.path, "wb") as f:
+            f.write(b"old")
+        db.db_set(b"new", b"v")
+        rdb_save(self.path)
+        with open(self.path, "rb") as f:
+            self.assertEqual([e.key for e in rdb_parse(f.read())], [b"new"])
+
+    def test_updates_lastsave(self):
+        before = int(time.time())
+        rdb_save(self.path)
+        self.assertGreaterEqual(rdb_module.rdb_lastsave(), before)
+
+    def test_a_failed_save_keeps_the_old_file_and_leaves_no_temp_file(self):
+        with open(self.path, "wb") as f:
+            f.write(b"old")
+        db.db_set(b"new", b"v")
+        with mock.patch("pyredis.resp.rdb.os.replace", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(RDBError):
+                rdb_save(self.path)
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"old")
+        self.assertEqual(os.listdir(self.dir), ["dump.rdb"])
+        self.assertEqual(rdb_module.rdb_lastsave(), 1000)
+
+    def test_a_missing_directory_is_an_error(self):
+        with self.assertRaises(RDBError):
+            rdb_save(os.fsencode(os.path.join(self.dir, "no-dir", "dump.rdb")))
+        self.assertEqual(rdb_module.rdb_lastsave(), 1000)
+
+
+class Client:
+    """Just enough RESP to talk to a real redis-server."""
+
+    def __init__(self, port: int):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.file = self.sock.makefile("rb")
+
+    def __call__(self, *args: bytes):
+        self.sock.sendall(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a), a) for a in args))
+        return self.read()
+
+    def read(self):
+        line = self.file.readline()
+        kind, rest = line[:1], line[1:-2]
+        if kind == b"$":
+            return None if rest == b"-1" else self.file.read(int(rest) + 2)[:-2]
+        if kind == b"*":
+            return [self.read() for _ in range(int(rest))]
+        return line[:-2]
+
+
+class TestRealRedisReadsOurFile(unittest.TestCase):
+    """The file Pyredis saves must be one real Redis accepts. Skipped without Redis installed."""
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        for key, value in STRINGS.items():
+            db.db_set(key, value)
+        db.db_set(b"ttl", b"v", 600_000)
+        self.enterContext(mock.patch.object(rdb_module, "g_lastsave", 0))
+        rdb_save(os.fsencode(os.path.join(self.dir, "dump.rdb")))
+
+    @unittest.skipUnless(shutil.which("redis-check-rdb"), "redis-check-rdb is not installed")
+    def test_redis_check_rdb_accepts_it(self):
+        r = subprocess.run(["redis-check-rdb", os.path.join(self.dir, "dump.rdb")], capture_output=True, text=True, timeout=30)
+        self.assertIn("Checksum OK", r.stdout + r.stderr)
+        self.assertIn("RDB looks OK", r.stdout + r.stderr)
+
+    @unittest.skipUnless(shutil.which("redis-server"), "redis-server is not installed")
+    def test_redis_server_loads_it(self):
+        port = free_port()
+        server = subprocess.Popen(
+            ["redis-server", "--port", str(port), "--dir", self.dir, "--save", "", "--appendonly", "no"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (server.poll() is None and server.kill(), server.wait()))
+        deadline = time.time() + 5
+        while True:
+            try:
+                client = Client(port)
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.05)
+        self.addCleanup(client.sock.close)
+        for key, value in STRINGS.items():
+            self.assertEqual(client(b"GET", key), value)
+        pttl = int(client(b"PTTL", b"ttl")[1:])
+        self.assertTrue(590_000 < pttl <= 600_000, pttl)
 
 
 if __name__ == "__main__":

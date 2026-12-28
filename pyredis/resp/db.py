@@ -92,14 +92,20 @@ def db_del(key: bytes) -> bool:
     return False
 
 
-def db_keys() -> list[bytes]:
-    """Every key that hasn't expired, in hash table order. As in Redis's KEYS, an expired key
-    is left out but not deleted here; active expiry deletes it."""
+def db_items() -> list[tuple[bytes, bytes, int | None]]:
+    """(key, value, ms left to live, or None for no TTL) for every key that hasn't expired,
+    in hash table order. Expired keys are left out but not deleted here."""
     now = now_ms()
-    keys = []
+    items = []
     for key in g_map.keys():
         node = g_map._get_hnode(key)
-        if node.heap_idx is not None and g_heap[node.heap_idx].value <= now:
-            continue
-        keys.append(key)
-    return keys
+        if node.heap_idx is None:
+            items.append((key, node.val, None))
+        elif g_heap[node.heap_idx].value > now:
+            items.append((key, node.val, g_heap[node.heap_idx].value - now))
+    return items
+
+
+def db_keys() -> list[bytes]:
+    """Every key that hasn't expired, as Redis's KEYS lists them."""
+    return [key for key, _, _ in db_items()]

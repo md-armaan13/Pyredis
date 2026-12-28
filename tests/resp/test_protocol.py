@@ -10,6 +10,7 @@ from pyredis.resp.protocol import (
     _encode_array,
     _encode_bulk,
     _encode_err,
+    _encode_int,
     _encode_null,
     _encode_simple,
     _parse_int,
@@ -351,6 +352,12 @@ class TestEncoders(unittest.TestCase):
         _encode_simple(out, b"PONG")
         _encode_bulk(out, b"hey")
         self.assertEqual(out, b"before+PONG\r\n$3\r\nhey\r\n")
+
+    def test_integer(self):
+        for n, expected in [(0, b":0\r\n"), (1798403907, b":1798403907\r\n"), (-1, b":-1\r\n"),
+                            (2**63 - 1, b":9223372036854775807\r\n"), (-(2**63), b":-9223372036854775808\r\n")]:
+            with self.subTest(n=n):
+                self.assertEqual(self.encode(_encode_int, n), expected)
 
     def test_error(self):
         self.assertEqual(self.encode(_encode_err, "ERR boom"), b"-ERR boom\r\n")

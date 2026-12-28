@@ -237,5 +237,41 @@ class TestIsolation(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "[] 1", out.stderr)
 
 
+class TestItems(unittest.TestCase):
+    """db_items: what a snapshot saves. Every live key, its value, and how long it has left."""
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        self.now = 2_000_000
+        patcher = mock.patch("pyredis.resp.db.now_ms", side_effect=lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_keys_values_and_time_left(self):
+        db.db_set(b"plain", b"1")
+        db.db_set(b"ttl", b"2", 1000)
+        self.now += 250
+        self.assertEqual(sorted(db.db_items()), [(b"plain", b"1", None), (b"ttl", b"2", 750)])
+
+    def test_expired_keys_are_left_out_but_not_deleted(self):
+        db.db_set(b"gone", b"v", 100)
+        self.now += 100
+        self.assertEqual(db.db_items(), [])
+        self.assertIsNotNone(db.g_map.lookup(b"gone"))
+
+    def test_empty(self):
+        self.assertEqual(db.db_items(), [])
+
+    def test_keys_agrees(self):
+        db.db_set(b"a", b"1")
+        db.db_set(b"b", b"2", 10)
+        db.db_set(b"c", b"3", 1000)
+        self.now += 10
+        self.assertEqual(sorted(db.db_keys()), sorted(k for k, _, _ in db.db_items()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 
+from pyredis.resp.rdb import crc64
 from tests.helpers import free_port, launch, recv_exact, wait_for_port
 
 PING = b"*1\r\n$4\r\nPING\r\n"
@@ -478,15 +479,17 @@ class TestRdbStage1Config(RespServerTestCase):
         self.assertEqual(self.config_get(b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$8\r\npear.rdb\r\n")
 
 
-# The CodeCrafters tester's file: version 0011, two metadata pairs, one key, checksum
-CODECRAFTERS_RDB = bytes.fromhex(
+# The CodeCrafters tester's file (written with the Go library hdt3213/rdb): version 0011,
+# two metadata pairs, one key, then a real CRC64, little-endian
+_CODECRAFTERS_BODY = bytes.fromhex(
     "524544495330303131"  # REDIS0011
     "fa0972656469732d76657205372e322e30"  # redis-ver 7.2.0
     "fa0a72656469732d62697473c040"  # redis-bits 64
     "fe00fb0100"  # database 0: 1 key, 0 with an expiry
     "0003666f6f03626172"  # foo = bar
-    "ff" + "00" * 8
+    "ff"
 )
+CODECRAFTERS_RDB = _CODECRAFTERS_BODY + struct.pack("<Q", crc64(_CODECRAFTERS_BODY))
 
 
 class TestRdbStage2ReadKey(RespServerTestCase):
@@ -533,6 +536,14 @@ class TestRdbStage2ReadKey(RespServerTestCase):
             self.start(f.read())
         self.assertEqual(self.call(b"KEYS", b"*"), b"*1\r\n$3\r\nfoo\r\n")
 
+    def test_a_file_with_a_wrong_checksum_stops_the_server(self):
+        with open(os.path.join(self.dir, "dump.rdb"), "wb") as f:
+            f.write(CODECRAFTERS_RDB.replace(b"\x03bar", b"\x03baz"))
+        proc = launch("--port", str(free_port()), "--dir", self.dir, "--dbfilename", "dump.rdb")
+        out, err = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("wrong RDB checksum", err)
+
     def test_a_corrupt_file_stops_the_server(self):
         # Like Redis: refuse to start rather than serve part of the data
         with open(os.path.join(self.dir, "dump.rdb"), "wb") as f:
@@ -541,6 +552,56 @@ class TestRdbStage2ReadKey(RespServerTestCase):
         out, err = proc.communicate(timeout=5)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("Fatal error loading the DB", err)
+
+
+class TestSnapshot(RespServerTestCase):
+    """SET some keys, SAVE, stop the server, start it again from the same file: the keys and
+    their TTLs are back, and a key whose TTL ran out in between is not."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="snapshot")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def start(self) -> socket.socket:
+        self.port = free_port()
+        self.proc = launch("--port", str(self.port), "--dir", self.dir)
+        self.addCleanup(self.stop_server)
+        wait_for_port(self.proc, self.port)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def call(self, s: socket.socket, *args: bytes) -> bytes:
+        s.sendall(resp_cmd(*args))
+        first = recv_line(s)
+        if first.startswith(b"*"):
+            return first + b"".join(read_resp(s) for _ in range(int(first[1:-2])))
+        if first.startswith(b"$") and not first.startswith(b"$-"):
+            return first + recv_exact(s, int(first[1:-2]) + 2)
+        return first
+
+    def test_keys_survive_a_restart(self):
+        s = self.start()
+        self.call(s, b"SET", b"plain", b"1")
+        self.call(s, b"SET", b"long", b"2", b"PX", b"600000")
+        self.call(s, b"SET", b"short", b"3", b"PX", b"200")
+        self.assertEqual(self.call(s, b"SAVE"), b"+OK\r\n")
+        self.assertEqual(os.listdir(self.dir), ["dump.rdb"])
+        self.stop_server()
+        time.sleep(0.3)  # "short" expires while the server is down
+
+        s = self.start()
+        self.assertEqual(self.call(s, b"GET", b"plain"), b"$1\r\n1\r\n")
+        self.assertEqual(self.call(s, b"GET", b"long"), b"$1\r\n2\r\n")
+        self.assertEqual(self.call(s, b"GET", b"short"), b"$-1\r\n")
+
+    def test_without_save_nothing_survives(self):
+        s = self.start()
+        self.call(s, b"SET", b"plain", b"1")
+        self.stop_server()
+        s = self.start()
+        self.assertEqual(self.call(s, b"KEYS", b"*"), b"*0\r\n")
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 class TestNoIdleTimeout(RespServerTestCase):

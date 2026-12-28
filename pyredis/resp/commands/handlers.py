@@ -1,6 +1,8 @@
 """Command handlers. Each gets the whole request (cmd[0] is the command's name) after
 dispatch.py has checked its arity, and appends its reply to data."""
 
+import os
+
 from pyredis.resp.commands.errors import (
     NOT_AN_INTEGER,
     SYNTAX_ERROR,
@@ -9,12 +11,14 @@ from pyredis.resp.commands.errors import (
 )
 from pyredis.resp.config import g_config
 from pyredis.resp.db import db_get, db_keys, db_set
+from pyredis.resp.rdb import RDBError, rdb_lastsave, rdb_save
 from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import (
     INT64_MAX,
     _encode_array,
     _encode_bulk,
     _encode_err,
+    _encode_int,
     _encode_null,
     _encode_simple,
     _parse_int,
@@ -114,3 +118,19 @@ def _config_get(cmd: list[bytes], data: bytearray) -> None:
     for name, value in found.values():
         _encode_bulk(data, name)
         _encode_bulk(data, value)
+
+
+def _save(cmd: list[bytes], data: bytearray) -> None:
+    # SAVE: write the snapshot now, in this thread, so no other client is answered until it's
+    # done. Like Redis, a failure is logged and the client only gets "-ERR"
+    try:
+        rdb_save(os.path.join(g_config[b"dir"], g_config[b"dbfilename"]))
+    except RDBError as e:
+        print(f"Failed saving the DB: {e}")
+        _encode_err(data, "ERR")
+        return
+    _encode_simple(data, b"OK")
+
+
+def _lastsave(cmd: list[bytes], data: bytearray) -> None:
+    _encode_int(data, rdb_lastsave())

@@ -22,6 +22,11 @@ def _encode_err(data: bytearray, msg: str) -> None:
     data.extend(b"-" + msg.replace("\r", " ").replace("\n", " ").encode() + b"\r\n")
 
 
+def _encode_int(data: bytearray, n: int) -> None:
+    """Append a RESP integer: :<n>\r\n."""
+    data.extend(b":%d\r\n" % n)
+
+
 def _encode_null(data: bytearray) -> None:
     """Append a RESP null bulk string: $-1\r\n (a missing value, not an empty one)."""
     data.extend(b"$-1\r\n")
