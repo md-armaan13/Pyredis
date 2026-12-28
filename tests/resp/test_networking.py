@@ -1,14 +1,27 @@
 """Tests for pyredis/resp/networking.py: the poll timeout, timers (active expiry, no idle timeout), keepalive."""
 
+import os
 import select
 import socket
+import subprocess
+import sys
+import tempfile
 import time
 import types
 import unittest
 from unittest import mock
 
-from pyredis.resp import db, networking
-from pyredis.resp.networking import MAX_POLL_TIMEOUT_MS, TCP_KEEPALIVE_S, Conn, _enable_keepalive, next_timeout_ms, process_timers
+from pyredis.resp import db, networking, rdb
+from pyredis.resp.networking import (
+    CHILD_CHECK_INTERVAL_MS,
+    MAX_POLL_TIMEOUT_MS,
+    TCP_KEEPALIVE_S,
+    Conn,
+    _enable_keepalive,
+    next_timeout_ms,
+    process_timers,
+)
+from tests.helpers import ROOT, free_port, wait_for_port
 from tests.resp.helpers import resp_server_thread
 
 
@@ -62,6 +75,40 @@ class TestNextTimeout(FakeClockTestCase):
         self.assertEqual(next_timeout_ms(), -1)
 
 
+class TestNextTimeoutWithABackgroundSave(FakeClockTestCase):
+    """While a BGSAVE child runs, the loop wakes at least every 100 ms (Redis's hz 10) to see
+    whether it has finished, whatever the TTL deadlines say. Without a child, nothing changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(rdb, "g_child_pid", 12345))
+
+    def test_the_interval_is_redis_hz_10(self):
+        self.assertEqual(CHILD_CHECK_INTERVAL_MS, 100)
+
+    def test_no_deadline(self):
+        # "Forever" (-1) must become 100, not stay -1: min(-1, 100) would be -1
+        self.assertEqual(next_timeout_ms(), 100)
+
+    def test_a_distant_deadline(self):
+        db.db_set(b"k", b"v", 3_600_000)
+        self.assertEqual(next_timeout_ms(), 100)
+
+    def test_a_deadline_sooner_than_the_interval(self):
+        db.db_set(b"k", b"v", 40)
+        self.assertEqual(next_timeout_ms(), 40)
+
+    def test_an_overdue_deadline(self):
+        db.db_set(b"k", b"v", 10)
+        self.now += 50
+        self.assertEqual(next_timeout_ms(), 0)
+
+    def test_once_the_child_is_gone_the_deadline_rules_again(self):
+        db.db_set(b"k", b"v", 3_600_000)
+        rdb.g_child_pid = None
+        self.assertEqual(next_timeout_ms(), 3_600_000)
+
+
 class TestProcessTimers(FakeClockTestCase):
     def test_deletes_due_keys(self):
         db.db_set(b"due", b"v", 10)
@@ -70,6 +117,12 @@ class TestProcessTimers(FakeClockTestCase):
         process_timers(select.poll(), {})
         self.assertIsNone(db.g_map.lookup(b"due"))
         self.assertEqual(db.g_map.lookup(b"future"), b"v")
+
+    def test_checks_on_the_background_save_every_pass(self):
+        with mock.patch("pyredis.resp.networking.rdb_check_child") as check:
+            process_timers(select.poll(), {})
+            process_timers(select.poll(), {})
+        self.assertEqual(check.call_count, 2)
 
     def test_never_closes_an_idle_connection(self):
         # Redis ships with timeout 0: quiet clients (BLPOP, SUBSCRIBE, replicas) must stay
@@ -98,6 +151,45 @@ class TestActiveExpiryInARunningServer(unittest.TestCase):
         time.sleep(0.25)  # no GET is sent: only the event loop's timers can delete it
         self.assertIsNone(db.g_map.lookup(b"ghost"))
         self.assertEqual(db.g_heap, [])
+
+
+class TestAnIdleServerNoticesTheSaveEnding(unittest.TestCase):
+    """A server with no clients still reaps its BGSAVE child within about 100 ms.
+
+    The server runs in its own process (forking from this one, which may run threads, could
+    deadlock). A background save is started just before the loop, then nobody sends anything:
+    only the loop's own wake-ups can reap the child. A child nobody reaps stays a zombie.
+    """
+
+    SCRIPT = (
+        "import os, sys, time\n"
+        "from unittest import mock\n"
+        "from pyredis.resp import rdb, server\n"
+        "port, d = int(sys.argv[1]), sys.argv[2]\n"
+        "real_save = rdb.rdb_save\n"
+        "with mock.patch.object(rdb, 'rdb_save', lambda p: (time.sleep(0.3), real_save(p))):\n"
+        "    pid = rdb.rdb_save_background(os.fsencode(os.path.join(d, 'bg.rdb')))\n"
+        "print('CHILD', pid, flush=True)\n"
+        "server.run_server(port=port, dir=d)\n"
+    )
+
+    def test_the_child_is_reaped_without_any_client_activity(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        port = free_port()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", self.SCRIPT, str(port), tmp], cwd=ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": ROOT},
+        )
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        line = proc.stdout.readline()
+        while not line.startswith("CHILD"):  # "Background saving started by pid ..." comes first
+            line = proc.stdout.readline()
+        child = int(line.split()[1])
+        wait_for_port(proc, port)
+        time.sleep(1.0)  # the child finishes about 0.3 s in; then nothing happens on any socket
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(state, "", f"the child is still there (state {state!r}): nobody reaped it")
+        self.assertTrue(os.path.exists(os.path.join(tmp, "bg.rdb")))
 
 
 IDLE_OPT = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE")

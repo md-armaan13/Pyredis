@@ -7,12 +7,14 @@ data/redis-8.4-*.rdb (next to this file) were written by a real redis-server 8.4
             PXAT 4102444800000, and "elsewhere" = "x" in database 1
 """
 
+import json
 import os
 import random
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -672,6 +674,290 @@ class TestSave(SaveTestCase):
         with self.assertRaises(RDBError):
             rdb_save(os.fsencode(os.path.join(self.dir, "no-dir", "dump.rdb")))
         self.assertEqual(rdb_module.rdb_lastsave(), 1000)
+
+
+class ForkTestCase(unittest.TestCase):
+    """Each test forks inside a fresh interpreter: the test process may already run threads
+    (the binary server's thread pool), and forking a process with threads can deadlock."""
+
+    def run_script(self, body: str) -> tuple[dict, str]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = (
+            "import json, os, sys, time\n"
+            "from unittest import mock\n"
+            "from pyredis.resp import db, rdb\n"
+            f"DIR = {tmp.name!r}\n"
+            "PATH = os.fsencode(os.path.join(DIR, 'dump.rdb'))\n"
+            "out = {}\n"
+            + body
+            + "\nprint('RESULT ' + json.dumps(out))\n"
+        )
+        r = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PYTHONPATH": ROOT})
+        results = [line for line in r.stdout.splitlines() if line.startswith("RESULT ")]
+        self.assertEqual(len(results), 1, f"stdout: {r.stdout!r}\nstderr: {r.stderr!r}")
+        out = json.loads(results[0][len("RESULT "):])
+        out["_dir"] = tmp.name
+        return out, r.stdout
+
+
+class TestSaveBackground(ForkTestCase):
+    """rdb_save_background forks; the child saves and exits, the parent returns at once."""
+
+    def test_the_child_saves_and_the_parent_keeps_track_of_it(self):
+        out, _ = self.run_script(
+            "for i in range(5): db.db_set(b'k%d' % i, b'v')\n"
+            "before = rdb.rdb_lastsave()\n"
+            "pid = rdb.rdb_save_background(PATH)\n"
+            "out['pid_kept'] = rdb.g_child_pid == pid and pid != os.getpid()\n"
+            "out['tmp'] = os.fsdecode(rdb.g_child_tmp)\n"
+            "out['expected_tmp'] = os.path.join(DIR, f'temp-{pid}.rdb')\n"
+            "_, status = os.waitpid(pid, 0)\n"
+            "out['code'] = os.waitstatus_to_exitcode(status)\n"
+            "out['keys'] = sorted(e.key.decode() for e in rdb.rdb_parse(open(PATH, 'rb').read()))\n"
+            "out['files'] = sorted(os.listdir(DIR))\n"
+            "out['lastsave_unchanged'] = rdb.rdb_lastsave() == before\n"
+        )
+        self.assertTrue(out["pid_kept"])
+        self.assertEqual(out["tmp"], out["expected_tmp"])  # named after the child, not the parent
+        self.assertEqual(out["code"], 0)
+        self.assertEqual(out["keys"], ["k0", "k1", "k2", "k3", "k4"])
+        self.assertEqual(out["files"], ["dump.rdb"])
+        # The child's g_lastsave is in the child's memory; the parent learns of the save later
+        self.assertTrue(out["lastsave_unchanged"])
+
+    def test_the_parent_does_not_wait_for_the_child(self):
+        out, _ = self.run_script(
+            "slow = lambda path: time.sleep(1)\n"
+            "with mock.patch.object(rdb, 'rdb_save', slow):\n"
+            "    t = time.perf_counter(); pid = rdb.rdb_save_background(PATH); out['took'] = time.perf_counter() - t\n"
+            "os.waitpid(pid, 0)\n"
+        )
+        self.assertLess(out["took"], 0.5)
+
+    def test_a_second_save_is_refused_while_one_runs(self):
+        out, _ = self.run_script(
+            "slow = lambda path: time.sleep(0.5)\n"
+            "with mock.patch.object(rdb, 'rdb_save', slow):\n"
+            "    pid = rdb.rdb_save_background(PATH)\n"
+            "    try:\n"
+            "        rdb.rdb_save_background(PATH); out['second'] = 'started'\n"
+            "    except rdb.RDBError as e:\n"
+            "        out['second'] = str(e)\n"
+            "out['still_first'] = rdb.g_child_pid == pid\n"
+            "os.waitpid(pid, 0)\n"
+        )
+        self.assertIn("in progress", out["second"])
+        self.assertTrue(out["still_first"])
+
+    def test_a_failed_save_exits_1_and_says_why(self):
+        out, stdout = self.run_script(
+            "pid = rdb.rdb_save_background(os.fsencode(os.path.join(DIR, 'missing', 'dump.rdb')))\n"
+            "_, status = os.waitpid(pid, 0)\n"
+            "out['code'] = os.waitstatus_to_exitcode(status)\n"
+        )
+        self.assertEqual(out["code"], 1)
+        self.assertIn("No such file or directory", stdout)
+
+    def test_the_child_never_returns_into_the_callers_code(self):
+        # Whatever the save raises, even KeyboardInterrupt or SystemExit, the child must end
+        # with os._exit: back in the caller it would run the parent's code (the event loop)
+        for error in ("KeyboardInterrupt()", "SystemExit(0)", "ValueError('boom')"):
+            with self.subTest(error=error):
+                out, stdout = self.run_script(
+                    f"def fail(path): raise {error}\n"
+                    "with mock.patch.object(rdb, 'rdb_save', fail):\n"
+                    "    pid = rdb.rdb_save_background(PATH)\n"
+                    "print('AFTER THE CALL', flush=True)\n"
+                    "_, status = os.waitpid(pid, 0)\n"
+                    "out['code'] = os.waitstatus_to_exitcode(status)\n"
+                )
+                self.assertEqual(stdout.count("AFTER THE CALL"), 1, "the child came back out of rdb_save_background")
+                self.assertEqual(out["code"], 1)
+
+    def test_the_child_skips_the_callers_cleanup(self):
+        # sys.exit() or an exception would unwind through the caller's finally blocks and run
+        # atexit handlers in the child too: cleanup meant for the server process. os._exit doesn't
+        out, stdout = self.run_script(
+            "import atexit\n"
+            "atexit.register(lambda: print('ATEXIT RAN', flush=True))\n"
+            "try:\n"
+            "    pid = rdb.rdb_save_background(PATH)\n"
+            "finally:\n"
+            "    print('FINALLY RAN', flush=True)\n"
+            "_, status = os.waitpid(pid, 0)\n"
+            "out['code'] = os.waitstatus_to_exitcode(status)\n"
+        )
+        self.assertEqual(out["code"], 0)
+        self.assertEqual(stdout.count("FINALLY RAN"), 1, stdout)
+        self.assertEqual(stdout.count("ATEXIT RAN"), 1, stdout)
+
+    def test_output_printed_before_the_fork_appears_once(self):
+        # stdout is a pipe here, so print() only buffers: unflushed text would be copied
+        # into the child and written again when the child prints
+        out, stdout = self.run_script(
+            "print('PRINTED BEFORE')\n"
+            "pid = rdb.rdb_save_background(os.fsencode(os.path.join(DIR, 'missing', 'dump.rdb')))\n"
+            "os.waitpid(pid, 0)\n"
+        )
+        self.assertEqual(stdout.count("PRINTED BEFORE"), 1, stdout)
+
+    def test_a_failed_fork_is_an_error_and_starts_nothing(self):
+        out, _ = self.run_script(
+            "with mock.patch.object(rdb.os, 'fork', side_effect=OSError(35, 'Resource temporarily unavailable')):\n"
+            "    try:\n"
+            "        rdb.rdb_save_background(PATH); out['error'] = None\n"
+            "    except rdb.RDBError as e:\n"
+            "        out['error'] = str(e)\n"
+            "out['child'] = rdb.g_child_pid\n"
+        )
+        self.assertIn("fork", out["error"])
+        self.assertIsNone(out["child"])
+
+
+class TestCheckChild(ForkTestCase):
+    """rdb_check_child: the parent's side of BGSAVE. Asks without waiting whether the child has
+    ended, then handles the three outcomes like Redis's backgroundSaveDoneHandler."""
+
+    # A child that has its temp file open, half written, when it gets killed
+    HALF_WRITTEN = (
+        "def half_written(p):\n"
+        "    with open(os.path.join(DIR, f'temp-{os.getpid()}.rdb'), 'wb') as f:\n"
+        "        f.write(b'REDIS0012'); f.flush(); time.sleep(10)\n"
+    )
+
+    def test_no_child(self):
+        out, stdout = self.run_script("out['result'] = rdb.rdb_check_child()\n")
+        self.assertIs(out["result"], False)
+
+    def test_a_running_child_is_left_alone(self):
+        out, _ = self.run_script(
+            "with mock.patch.object(rdb, 'rdb_save', lambda p: time.sleep(1)):\n"
+            "    pid = rdb.rdb_save_background(PATH)\n"
+            "t = time.perf_counter(); out['result'] = rdb.rdb_check_child(); out['took'] = time.perf_counter() - t\n"
+            "out['still_tracked'] = rdb.g_child_pid == pid\n"
+            "os.waitpid(pid, 0)\n"
+        )
+        self.assertIs(out["result"], False)
+        self.assertLess(out["took"], 0.1)  # WNOHANG: asked, didn't wait
+        self.assertTrue(out["still_tracked"])
+
+    def test_success_updates_lastsave_and_reaps_the_child(self):
+        out, stdout = self.run_script(
+            "db.db_set(b'k', b'v')\n"
+            "rdb.g_lastsave = 0\n"
+            "start = int(time.time())\n"
+            "pid = rdb.rdb_save_background(PATH)\n"
+            "time.sleep(0.5)\n"
+            "out['result'] = rdb.rdb_check_child()\n"
+            "out['lastsave_updated'] = rdb.rdb_lastsave() >= start\n"
+            "out['cleared'] = rdb.g_child_pid is None and rdb.g_child_tmp is None\n"
+            "try:\n"
+            "    os.waitpid(pid, os.WNOHANG); out['zombie'] = True\n"
+            "except ChildProcessError:\n"
+            "    out['zombie'] = False\n"
+            "out['saved'] = [e.key.decode() for e in rdb.rdb_parse(open(PATH, 'rb').read())]\n"
+        )
+        self.assertIs(out["result"], True)
+        self.assertTrue(out["lastsave_updated"])
+        self.assertTrue(out["cleared"])
+        self.assertFalse(out["zombie"], "the child was not reaped")
+        self.assertEqual(out["saved"], ["k"])
+
+    def test_a_failed_save_keeps_lastsave(self):
+        out, stdout = self.run_script(
+            "rdb.g_lastsave = 1000\n"
+            "pid = rdb.rdb_save_background(os.fsencode(os.path.join(DIR, 'missing', 'dump.rdb')))\n"
+            "time.sleep(0.5)\n"
+            "out['result'] = rdb.rdb_check_child()\n"
+            "out['lastsave'] = rdb.rdb_lastsave()\n"
+            "out['cleared'] = rdb.g_child_pid is None\n"
+        )
+        self.assertIs(out["result"], True)
+        self.assertEqual(out["lastsave"], 1000)
+        self.assertTrue(out["cleared"])
+        self.assertIn("error", stdout)
+
+    def test_a_killed_child_counts_as_failed_and_its_temp_file_is_removed(self):
+        # A killed child's exit code reads as 0 (WEXITSTATUS of a signal status), so a check
+        # that skipped WIFEXITED would report success. Its own cleanup never ran either
+        for sig in ("SIGKILL", "SIGTERM"):
+            with self.subTest(sig=sig):
+                out, stdout = self.run_script(
+                    "import signal\n"
+                    + self.HALF_WRITTEN
+                    + "rdb.g_lastsave = 1000\n"
+                    "with mock.patch.object(rdb, 'rdb_save', half_written):\n"
+                    "    pid = rdb.rdb_save_background(PATH)\n"
+                    "time.sleep(0.3)\n"
+                    f"os.kill(pid, signal.{sig}); time.sleep(0.3)\n"
+                    "out['temp_existed'] = os.path.exists(rdb.g_child_tmp)\n"
+                    "out['result'] = rdb.rdb_check_child()\n"
+                    "out['lastsave'] = rdb.rdb_lastsave()\n"
+                    "out['files'] = os.listdir(DIR)\n"
+                    "out['cleared'] = rdb.g_child_pid is None and rdb.g_child_tmp is None\n"
+                )
+                self.assertTrue(out["temp_existed"])
+                self.assertIs(out["result"], True)
+                self.assertEqual(out["lastsave"], 1000)
+                self.assertEqual(out["files"], [])
+                self.assertTrue(out["cleared"])
+
+    def test_a_child_reaped_elsewhere_is_logged_not_raised(self):
+        # Raising here would stop the event loop, and so the whole server
+        out, stdout = self.run_script(
+            "rdb.g_lastsave = 1000\n"
+            "pid = rdb.rdb_save_background(PATH)\n"
+            "os.waitpid(pid, 0)\n"
+            "out['result'] = rdb.rdb_check_child()\n"
+            "out['lastsave'] = rdb.rdb_lastsave()\n"
+            "out['cleared'] = rdb.g_child_pid is None and rdb.g_child_tmp is None\n"
+        )
+        self.assertIs(out["result"], True)
+        self.assertEqual(out["lastsave"], 1000)
+        self.assertTrue(out["cleared"])
+        self.assertIn("No child processes", stdout)
+
+    def test_a_temp_file_that_cant_be_removed_is_logged_not_raised(self):
+        out, stdout = self.run_script(
+            "import signal\n"
+            + self.HALF_WRITTEN
+            + "with mock.patch.object(rdb, 'rdb_save', half_written):\n"
+            "    pid = rdb.rdb_save_background(PATH)\n"
+            "time.sleep(0.3); os.kill(pid, signal.SIGKILL); time.sleep(0.3)\n"
+            "with mock.patch.object(rdb.os, 'unlink', side_effect=PermissionError(13, 'Permission denied')):\n"
+            "    out['result'] = rdb.rdb_check_child()\n"
+            "out['cleared'] = rdb.g_child_pid is None\n"
+        )
+        self.assertIs(out["result"], True)
+        self.assertTrue(out["cleared"])
+        self.assertIn("Permission denied", stdout)
+
+    def test_a_new_save_can_start_once_the_old_one_is_handled(self):
+        out, _ = self.run_script(
+            "first = rdb.rdb_save_background(PATH)\n"
+            "time.sleep(0.5); rdb.rdb_check_child()\n"
+            "second = rdb.rdb_save_background(PATH)\n"
+            "out['second_started'] = second != first and rdb.g_child_pid == second\n"
+            "os.waitpid(second, 0)\n"
+        )
+        self.assertTrue(out["second_started"])
+
+    def test_other_children_of_the_process_are_left_alone(self):
+        # waitpid(-1) would collect any finished child, here subprocess's, and steal its status
+        out, _ = self.run_script(
+            "import subprocess\n"
+            "other = subprocess.Popen([sys.executable, '-c', 'import sys; sys.exit(7)'])\n"
+            "with mock.patch.object(rdb, 'rdb_save', lambda p: time.sleep(1)):\n"
+            "    pid = rdb.rdb_save_background(PATH)\n"
+            "time.sleep(0.5)  # the other child has exited; the save is still running\n"
+            "out['result'] = rdb.rdb_check_child()\n"
+            "out['other_code'] = other.wait()\n"
+            "os.waitpid(pid, 0)\n"
+        )
+        self.assertIs(out["result"], False)
+        self.assertEqual(out["other_code"], 7)
 
 
 class Client:

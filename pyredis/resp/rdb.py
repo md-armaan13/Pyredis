@@ -11,12 +11,16 @@ import errno
 import os
 import struct
 import time
+import sys
 from dataclasses import dataclass
 
+from pyredis.resp.config import g_config
 from pyredis.resp.db import db_items, db_set
 from pyredis.resp.protocol import _parse_int
 
-RDB_VERSION = 12  # the version saved, and the newest one loaded (Redis 7.4 to 8.x write 12)
+RDB_VERSION = (
+    12  # the version saved, and the newest one loaded (Redis 7.4 to 8.x write 12)
+)
 
 # Opcodes, as in Redis's rdb.h
 RDB_OPCODE_IDLE = 0xF8  # LRU idle time of the next key
@@ -171,14 +175,18 @@ def rdb_parse(data: bytes) -> list[RdbEntry]:
         kind = _byte(data, pos)
         pos += 1
         if kind == RDB_OPCODE_EOF:
-            if version >= 5:  # since Redis 2.6, a CRC64 of every byte up to here follows
+            if (
+                version >= 5
+            ):  # since Redis 2.6, a CRC64 of every byte up to here follows
                 raw, _ = _take(data, pos, 8)
                 stored = struct.unpack("<Q", raw)[0]
                 # 0 means the file was saved with rdbchecksum no: Redis skips the check
                 if stored != 0:
                     computed = crc64(data[:pos])
                     if stored != computed:
-                        raise RDBError(f"wrong RDB checksum expected: ({computed:x}) got ({stored:x})")
+                        raise RDBError(
+                            f"wrong RDB checksum expected: ({computed:x}) got ({stored:x})"
+                        )
             return entries
         if kind == RDB_OPCODE_AUX:
             _, pos = _read_string(data, pos)  # name: redis-ver, ctime, ...
@@ -204,7 +212,9 @@ def rdb_parse(data: bytes) -> list[RdbEntry]:
             entries.append(RdbEntry(db, key, value, expire_ms))
             expire_ms = None
         else:
-            raise RDBError(f"unsupported value type or opcode 0x{kind:02x} (only strings are supported)")
+            raise RDBError(
+                f"unsupported value type or opcode 0x{kind:02x} (only strings are supported)"
+            )
 
 
 def _unix_time_ms() -> int:
@@ -240,6 +250,7 @@ def rdb_load(path: bytes) -> int:
             continue
         loaded += 1
     return loaded
+
 
 # Reflected means bits are taken lowest first, so the table is built from the bit-reversed form
 _CRC64_POLY_REVERSED = 0x95AC9329AC4BC9B5
@@ -342,7 +353,11 @@ def rdb_dump() -> bytes:
     return bytes(out)
 
 
-g_lastsave = int(time.time())  # Unix time of the last successful save; startup counts as one
+g_lastsave = int(
+    time.time()
+)  # Unix time of the last successful save; startup counts as one
+g_child_pid = None
+g_child_tmp = None
 
 
 def rdb_lastsave() -> int:
@@ -385,3 +400,89 @@ def rdb_save(path: bytes) -> None:
             os.unlink(tmp)
         raise RDBError(f"can't save to {os.fsdecode(path)}: {e.strerror}") from e
     g_lastsave = int(time.time())
+
+
+def rdb_save_background(path: bytes) -> int:
+    """Save the keyspace in the background the way Redis's rdbSaveBackground does: fork a
+    child process, let it save to temp-<pid>.rdb, and return its PID. The child process
+    will call rdb_save().
+
+    Raises RDBError if the fork fails.
+    """
+    global g_child_pid, g_child_tmp
+    if g_child_pid is not None:
+        raise RDBError("Background save already in progress")
+    sys.stdout.flush()
+
+    try:
+        pid = os.fork()
+    except OSError as e:
+        raise RDBError(f"can't save in background: fork: {e.strerror}") from e
+    if pid == 0:
+        code = 1
+        try:
+            rdb_save(path)
+            code = 0
+        except BaseException as e:
+            print(f"Background save failed: {e}", flush=True)
+        finally:
+            os._exit(code)
+    if pid > 0:
+        g_child_pid = pid
+        directory = os.path.dirname(path) or b"."
+        g_child_tmp = os.path.join(directory, b"temp-%d.rdb" % g_child_pid)
+
+        print(f"Background saving started by pid {pid}", flush=True)
+
+    return pid
+
+
+def rdb_check_child() -> bool:
+    """The parent's side of BGSAVE, run on every pass of the event loop (Redis's
+    checkChildrenDone and backgroundSaveDoneHandler): ask, without waiting, whether the
+    child has ended; if it has, record how, and forget it.
+
+    Returns True if a background save ended during this call. Problems are logged, never
+    raised: this runs inside the event loop, where an exception would stop the server.
+    """
+    global g_child_pid, g_child_tmp, g_lastsave
+    if g_child_pid is None:
+        return False
+    try:
+        pid, status = os.waitpid(g_child_pid, os.WNOHANG)
+    except OSError as e:
+        print(f"Background saving error: waitpid: {e.strerror}", flush=True)
+        g_child_pid = g_child_tmp = None
+        return True
+
+    if pid == 0:
+        return False  # still saving
+
+    code = os.waitstatus_to_exitcode(status)
+    if code == 0:
+        print("Background saving terminated with success", flush=True)
+        g_lastsave = int(time.time())
+    else:
+        if code > 0:
+            print("Background saving error", flush=True)
+        else:
+            print(f"Background saving terminated by signal {-code}", flush=True)
+
+        try:
+            os.unlink(g_child_tmp)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"Can't remove {os.fsdecode(g_child_tmp)}: {e.strerror}", flush=True)
+
+    g_child_pid = g_child_tmp = None
+    return True
+
+
+def rdb_child_running() -> bool:
+    return g_child_pid is not None
+
+
+def rdb_path() -> bytes:
+    path = os.path.join(g_config[b"dir"], g_config[b"dbfilename"])
+    return path

@@ -4,12 +4,13 @@ import socket
 from pyredis.resp.commands import process_command
 from pyredis.resp.db import db_next_deadline, process_key_deletion
 from pyredis.resp.protocol import ProtocolError, _encode_err, try_parse
+from pyredis.resp.rdb import rdb_check_child, rdb_child_running
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
 MAX_POLL_TIMEOUT_MS = (1 << 31) - 1
 TCP_KEEPALIVE_S = 300  # Redis's tcp-keepalive default
-
+CHILD_CHECK_INTERVAL_MS = 100
 STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
@@ -32,6 +33,12 @@ def next_timeout_ms() -> int:
     timeout = -1
     if ttl_deadline is not None:
         timeout = max(0, ttl_deadline - now)
+    if rdb_child_running():
+        if(timeout == -1):
+            timeout = CHILD_CHECK_INTERVAL_MS
+        else:
+            timeout = min(timeout, CHILD_CHECK_INTERVAL_MS)
+
     return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 
@@ -181,6 +188,7 @@ def process_and_flush(conn: Conn):
 def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
     now = now_ms()
     process_key_deletion(now)
+    rdb_check_child()
 
 
 def connection_io(

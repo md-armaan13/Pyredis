@@ -6,7 +6,7 @@ the others with helpers such as addReplyErrorArity and addReplyErrorExpireTime.
 
 SYNTAX_ERROR = "ERR syntax error"
 NOT_AN_INTEGER = "ERR value is not an integer or out of range"
-
+BGSAVE_IN_PROGRESS = "ERR Background save already in progress"
 
 def wrong_arity(name: str) -> str:
     # name is the command's name from the table, lowercase: "get", or "config|get" for a subcommand

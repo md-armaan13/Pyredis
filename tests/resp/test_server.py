@@ -554,9 +554,8 @@ class TestRdbStage2ReadKey(RespServerTestCase):
         self.assertIn("Fatal error loading the DB", err)
 
 
-class TestSnapshot(RespServerTestCase):
-    """SET some keys, SAVE, stop the server, start it again from the same file: the keys and
-    their TTLs are back, and a key whose TTL ran out in between is not."""
+class SnapshotServerTestCase(RespServerTestCase):
+    """A server whose --dir is a fresh temp directory, and a client to talk to it."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="snapshot")
@@ -580,6 +579,11 @@ class TestSnapshot(RespServerTestCase):
             return first + recv_exact(s, int(first[1:-2]) + 2)
         return first
 
+
+class TestSnapshot(SnapshotServerTestCase):
+    """SET some keys, SAVE, stop the server, start it again from the same file: the keys and
+    their TTLs are back, and a key whose TTL ran out in between is not."""
+
     def test_keys_survive_a_restart(self):
         s = self.start()
         self.call(s, b"SET", b"plain", b"1")
@@ -602,6 +606,61 @@ class TestSnapshot(RespServerTestCase):
         s = self.start()
         self.assertEqual(self.call(s, b"KEYS", b"*"), b"*0\r\n")
         self.assertEqual(os.listdir(self.dir), [])
+
+
+class TestBackgroundSave(SnapshotServerTestCase):
+    """BGSAVE with a real fork: the server keeps answering while the child writes, refuses a
+    second save until the child is done, then LASTSAVE moves and a restart loads the file."""
+
+    def fill(self, s: socket.socket, n: int) -> None:
+        # Enough keys that the child takes a while to write them (~0.5 s for 100,000)
+        for start in range(0, n, 1000):
+            s.sendall(b"".join(resp_cmd(b"SET", b"key:%d" % i, b"value") for i in range(start, min(start + 1000, n))))
+            recv_exact(s, 5 * (min(start + 1000, n) - start))  # 1000 x "+OK\r\n"
+
+    def wait_for_lastsave_after(self, s: socket.socket, before: bytes, timeout: float = 5.0) -> bytes:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            now = self.call(s, b"LASTSAVE")
+            if now != before:
+                return now
+            time.sleep(0.05)
+        self.fail("LASTSAVE never changed: the parent didn't notice the child finish")
+
+    def test_bgsave_then_restart(self):
+        s = self.start()
+        self.call(s, b"SET", b"plain", b"1")
+        self.call(s, b"SET", b"long", b"2", b"PX", b"600000")
+        time.sleep(1.1)  # so LASTSAVE (whole seconds) can show the save
+        before = self.call(s, b"LASTSAVE")
+        self.assertEqual(self.call(s, b"BGSAVE"), b"+Background saving started\r\n")
+        self.wait_for_lastsave_after(s, before)
+        self.assertEqual(os.listdir(self.dir), ["dump.rdb"])
+        self.stop_server()
+
+        s = self.start()
+        self.assertEqual(self.call(s, b"GET", b"plain"), b"$1\r\n1\r\n")
+        self.assertEqual(self.call(s, b"GET", b"long"), b"$1\r\n2\r\n")
+
+    def test_the_server_keeps_answering_while_the_child_writes(self):
+        s = self.start()
+        self.fill(s, 100_000)
+        time.sleep(1.1)
+        before = self.call(s, b"LASTSAVE")
+        self.assertEqual(self.call(s, b"BGSAVE"), b"+Background saving started\r\n")
+
+        # The child is still writing: everything below is answered at once, by the parent
+        t = time.perf_counter()
+        self.assertEqual(self.call(s, b"PING"), b"+PONG\r\n")
+        self.assertEqual(self.call(s, b"BGSAVE"), b"-ERR Background save already in progress\r\n")
+        self.assertEqual(self.call(s, b"SAVE"), b"-ERR Background save already in progress\r\n")
+        self.assertEqual(self.call(s, b"BGSAVE", b"NOW"), b"-ERR syntax error\r\n")
+        self.assertEqual(self.call(s, b"LASTSAVE"), before)
+        self.assertEqual(self.call(s, b"GET", b"key:99999"), b"$5\r\nvalue\r\n")
+        self.assertLess(time.perf_counter() - t, 0.3, "the parent waited for the child")
+
+        self.wait_for_lastsave_after(s, before)
+        self.assertEqual(self.call(s, b"BGSAVE"), b"+Background saving started\r\n")  # free again
 
 
 class TestNoIdleTimeout(RespServerTestCase):

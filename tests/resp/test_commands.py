@@ -381,7 +381,7 @@ class TestTable(unittest.TestCase):
     def test_arities_match_redis(self):
         # From COMMAND INFO on redis-server 8.4
         expected = {
-            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1,
+            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1,
             "config": -2, "config|get": -3,
         }
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
@@ -507,6 +507,59 @@ class TestSave(unittest.TestCase):
     def test_arity(self):
         self.assertEqual(run(b"SAVE", b"x"), b"-ERR wrong number of arguments for 'save' command\r\n")
         self.assertEqual(run(b"LASTSAVE", b"x"), b"-ERR wrong number of arguments for 'lastsave' command\r\n")
+
+
+class TestBgsave(unittest.TestCase):
+    """BGSAVE [SCHEDULE] and its replies, recorded from redis-server 8.4. The fork is replaced
+    by a mock here (forking this test process could deadlock); a real one is in test_server."""
+
+    STARTED = b"+Background saving started\r\n"
+    IN_PROGRESS = b"-ERR Background save already in progress\r\n"
+    SYNTAX = b"-ERR syntax error\r\n"
+
+    def setUp(self):
+        # A trailing "/" on dir: the path must be joined like the one startup loads, not glued
+        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/data/", b"dbfilename": b"snap.rdb"}))
+        self.enterContext(mock.patch.object(rdb, "g_child_pid", None))
+        self.fork = self.enterContext(mock.patch("pyredis.resp.commands.handlers.rdb_save_background", return_value=4242))
+
+    def test_starts_a_background_save_of_dir_and_dbfilename(self):
+        self.assertEqual(run(b"BGSAVE"), self.STARTED)
+        self.fork.assert_called_once_with(b"/data/snap.rdb")
+
+    def test_schedule_is_accepted_in_any_case(self):
+        for word in (b"SCHEDULE", b"schedule", b"Schedule"):
+            with self.subTest(word=word):
+                self.assertEqual(run(b"BGSAVE", word), self.STARTED)
+
+    def test_any_other_argument_is_a_syntax_error(self):
+        for args in [(b"NOW",), (b"",), (b"SCHEDULE", b"extra"), (b"NOW", b"extra"), (b"schedule", b"schedule")]:
+            with self.subTest(args=args):
+                self.assertEqual(run(b"BGSAVE", *args), self.SYNTAX)
+        self.fork.assert_not_called()
+
+    def test_refused_while_a_save_runs(self):
+        rdb.g_child_pid = 4242
+        self.assertEqual(run(b"BGSAVE"), self.IN_PROGRESS)
+        self.assertEqual(run(b"BGSAVE", b"SCHEDULE"), self.IN_PROGRESS)
+        self.fork.assert_not_called()
+
+    def test_the_syntax_is_checked_before_the_running_save(self):
+        # Redis replied "syntax error" to BGSAVE NOW while a save was running
+        rdb.g_child_pid = 4242
+        self.assertEqual(run(b"BGSAVE", b"NOW"), self.SYNTAX)
+
+    def test_save_is_refused_while_a_background_save_runs(self):
+        rdb.g_child_pid = 4242
+        with mock.patch("pyredis.resp.commands.handlers.rdb_save") as save:
+            self.assertEqual(run(b"SAVE"), self.IN_PROGRESS)
+        save.assert_not_called()
+
+    def test_a_failed_fork_replies_err_like_redis(self):
+        self.fork.side_effect = rdb.RDBError("can't save in background: fork: Resource temporarily unavailable")
+        with mock.patch("builtins.print") as log:
+            self.assertEqual(run(b"BGSAVE"), b"-ERR\r\n")
+        self.assertIn("fork", str(log.call_args.args[0]))
 
 
 class TestPackageLayout(unittest.TestCase):

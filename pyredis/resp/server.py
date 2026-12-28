@@ -5,7 +5,7 @@ import traceback
 
 from pyredis.resp.event_loop import run_event_loop
 from pyredis.resp.config import g_config
-from pyredis.resp.rdb import RDBError, rdb_load
+from pyredis.resp.rdb import RDBError, rdb_load, rdb_path
 
 
 def run_server(
@@ -31,7 +31,7 @@ def run_server(
 
     # Like Redis, refuse to start on a file that can't be loaded rather than serve part of it
     try:
-        loaded = rdb_load(os.path.join(g_config[b"dir"], g_config[b"dbfilename"]))
+        loaded = rdb_load(rdb_path())
     except RDBError as e:
         print(f"Fatal error loading the DB: {e}. Exiting.", file=sys.stderr)
         raise SystemExit(1) from e

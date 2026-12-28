@@ -4,6 +4,7 @@ dispatch.py has checked its arity, and appends its reply to data."""
 import os
 
 from pyredis.resp.commands.errors import (
+    BGSAVE_IN_PROGRESS,
     NOT_AN_INTEGER,
     SYNTAX_ERROR,
     invalid_expire_time,
@@ -11,7 +12,14 @@ from pyredis.resp.commands.errors import (
 )
 from pyredis.resp.config import g_config
 from pyredis.resp.db import db_get, db_keys, db_set
-from pyredis.resp.rdb import RDBError, rdb_lastsave, rdb_save
+from pyredis.resp.rdb import (
+    RDBError,
+    rdb_child_running,
+    rdb_lastsave,
+    rdb_path,
+    rdb_save,
+    rdb_save_background,
+)
 from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import (
     INT64_MAX,
@@ -123,8 +131,11 @@ def _config_get(cmd: list[bytes], data: bytearray) -> None:
 def _save(cmd: list[bytes], data: bytearray) -> None:
     # SAVE: write the snapshot now, in this thread, so no other client is answered until it's
     # done. Like Redis, a failure is logged and the client only gets "-ERR"
+    if rdb_child_running():
+        _encode_err(data, BGSAVE_IN_PROGRESS)
+        return
     try:
-        rdb_save(os.path.join(g_config[b"dir"], g_config[b"dbfilename"]))
+        rdb_save(rdb_path())
     except RDBError as e:
         print(f"Failed saving the DB: {e}")
         _encode_err(data, "ERR")
@@ -134,3 +145,24 @@ def _save(cmd: list[bytes], data: bytearray) -> None:
 
 def _lastsave(cmd: list[bytes], data: bytearray) -> None:
     _encode_int(data, rdb_lastsave())
+
+
+def _bgsave(cmd: list[bytes], data: bytearray) -> None:
+    # BGSAVE [SCHEDULE]: fork a child that writes the snapshot; the parent replies at once.
+    # In Redis, SCHEDULE only matters while an AOF rewrite runs (the save waits for it).
+    # Pyredis has no other kind of child, so SCHEDULE is accepted and changes nothing
+    if not (len(cmd) == 1 or (len(cmd) == 2 and cmd[1].lower() == b"schedule")):
+        _encode_err(data, SYNTAX_ERROR)  # checked first, as in Redis, even during a save
+        return
+
+    if rdb_child_running():
+        _encode_err(data, BGSAVE_IN_PROGRESS)
+        return
+
+    try:
+        rdb_save_background(rdb_path())
+    except RDBError as e:
+        print(e)  # "can't save in background: fork: ..."
+        _encode_err(data, "ERR")
+        return
+    _encode_simple(data, b"Background saving started")
