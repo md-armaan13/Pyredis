@@ -2,6 +2,7 @@
 
 import ast
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,25 @@ class TestLauncherFlags(unittest.TestCase):
         # Redis starts with dir ./ (reported as the full path) and dbfilename dump.rdb
         kwargs = self.run_main()
         self.assertEqual((kwargs["dir"], kwargs["dbfilename"]), (os.getcwd(), "dump.rdb"))
+
+    def test_save_reaches_the_resp_server(self):
+        self.assertEqual(self.run_main("--save", "60 1")["save"], "60 1")
+        self.assertEqual(self.run_main("--save", "")["save"], "")
+
+    def test_several_save_flags_add_up(self):
+        # Redis: --save "60 1" --save "300 10" gives CONFIG GET save "60 1 300 10"
+        self.assertEqual(self.run_main("--save", "60 1", "--save", "300 10")["save"], "60 1 300 10")
+
+    def test_save_not_given_keeps_the_default(self):
+        self.assertIsNone(self.run_main()["save"])
+
+    def test_the_binary_server_gets_only_the_port(self):
+        # It keeps nothing on disk: dir, dbfilename and save would be a TypeError there
+        with mock.patch.object(sys, "argv", ["pyredis", "--protocol", "binary", "--port", "6380", "--save", "60 1"]), \
+             mock.patch("pyredis.binary.server.run_server") as fake, \
+             mock.patch("builtins.print"):
+            launcher.main()
+        self.assertEqual(fake.call_args.kwargs, {"port": 6380})
 
     def test_resp_server_starts_with_the_testers_flags(self):
         port = free_port()
@@ -78,10 +98,48 @@ class TestRunServerStoresConfig(unittest.TestCase):
             dir=os.fsdecode(b"/tmp/caf\xe9"), dbfilename=os.fsdecode(b"d\xffmp.rdb"))
         self.assertEqual((seen[b"dir"], seen[b"dbfilename"]), (b"/tmp/caf\xe9", b"d\xffmp.rdb"))
 
+    def test_save_is_stored_tidied(self):
+        seen = self.config_when_the_loop_starts(save="+60 01")
+        self.assertEqual(seen[b"save"], b"60 1")
+
     def test_settings_not_given_keep_their_defaults(self):
         config.g_config.update({b"dir": b"/the/default", b"dbfilename": b"default.rdb"})
         seen = self.config_when_the_loop_starts()
         self.assertEqual((seen[b"dir"], seen[b"dbfilename"]), (b"/the/default", b"default.rdb"))
+
+
+class TestSaveOverTheWire(unittest.TestCase):
+    """--save as the server receives it, and CONFIG GET save as clients read it."""
+
+    def config_get_save(self, *flags: str) -> bytes:
+        port = free_port()
+        proc = launch("--port", str(port), "--dir", tempfile.mkdtemp(), *flags)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        wait_for_port(proc, port)
+        s = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(b"*3\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n$4\r\nsave\r\n")
+        reply = b""
+        while not (reply.count(b"\r\n") >= 5):
+            reply += s.recv(1024)
+        return reply
+
+    def test_default(self):
+        self.assertEqual(self.config_get_save(), b"*2\r\n$4\r\nsave\r\n$23\r\n3600 1 300 100 60 10000\r\n")
+
+    def test_given_values_are_shown_tidied(self):
+        self.assertEqual(self.config_get_save("--save", "+60 01", "--save", "300 10"), b"*2\r\n$4\r\nsave\r\n$11\r\n60 1 300 10\r\n")
+
+    def test_turned_off(self):
+        self.assertEqual(self.config_get_save("--save", ""), b"*2\r\n$4\r\nsave\r\n$0\r\n\r\n")
+
+    def test_an_invalid_value_stops_the_server_like_redis(self):
+        for value in ["3600", "0 1", "60 -1", "abc 1"]:
+            with self.subTest(value=value):
+                proc = launch("--port", str(free_port()), "--dir", tempfile.mkdtemp(), "--save", value)
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("Invalid save parameters", err)
 
 
 class TestDefaults(unittest.TestCase):
@@ -93,7 +151,11 @@ class TestDefaults(unittest.TestCase):
                 [sys.executable, "-c", "from pyredis.resp.config import g_config; print(repr(g_config))"],
                 cwd=tmp, env={**os.environ, "PYTHONPATH": ROOT}, capture_output=True, text=True, check=True,
             ).stdout
-            expected = {b"dir": os.fsencode(os.path.realpath(tmp)), b"dbfilename": b"dump.rdb"}
+            expected = {
+                b"dir": os.fsencode(os.path.realpath(tmp)),
+                b"dbfilename": b"dump.rdb",
+                b"save": b"3600 1 300 100 60 10000",  # Redis's default save points
+            }
         self.assertEqual(ast.literal_eval(out), expected)
 
 

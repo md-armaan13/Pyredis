@@ -13,6 +13,12 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=6379)
     parser.add_argument("--dir", default=os.getcwd())
     parser.add_argument("--dbfilename", default="dump.rdb")
+    parser.add_argument(
+        "--save",
+        action="append",
+        help='save points: "seconds changes ..." (default "3600 1 300 100 60 10000"; "" turns '
+        "them off). Several --save flags add up, as in Redis",
+    )
 
     args = parser.parse_args()
 
@@ -24,7 +30,11 @@ def main() -> None:
 
     print(f"Starting {args.protocol} server on port {args.port}")
     try:
-        run_server(port=args.port, dir=args.dir, dbfilename=args.dbfilename)
+        if args.protocol == "binary":
+            run_server(port=args.port)  # the book's server keeps nothing on disk
+        else:
+            save = None if args.save is None else " ".join(args.save)
+            run_server(port=args.port, dir=args.dir, dbfilename=args.dbfilename, save=save)
     except KeyboardInterrupt:
         print("Server shutting down...")
 

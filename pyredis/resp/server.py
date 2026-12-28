@@ -5,12 +5,13 @@ import traceback
 
 from pyredis.resp.event_loop import run_event_loop
 from pyredis.resp.config import g_config
-from pyredis.resp.rdb import RDBError, rdb_load, rdb_path
+from pyredis.resp.rdb import RDBError, rdb_load, rdb_path, rdb_set_save_params
 
 
 def run_server(
     dir: str | None = None,
     dbfilename: str | None = None,
+    save: str | None = None,
     host: str = "127.0.0.1",
     port: int = 6379,
 ):
@@ -23,11 +24,18 @@ def run_server(
 
     server_socket.setblocking(False)
     # A setting that wasn't given keeps its default from config.py.
-    # os.fsencode gives back the exact bytes of a path, even ones that aren't UTF-8
+    # os.fsencode gives back the exact bytes of a path, even  ones that aren't UTF-8
     if dir is not None:
         g_config[b"dir"] = os.fsencode(dir)
     if dbfilename is not None:
         g_config[b"dbfilename"] = os.fsencode(dbfilename)
+    if save is not None:
+        try:
+            rdb_set_save_params(save)
+        except ValueError as e:
+            # Like Redis: a bad setting stops the server before it serves anyone
+            print(f"Fatal config error: save {save!r}: {e}", file=sys.stderr)
+            raise SystemExit(1) from e
 
     # Like Redis, refuse to start on a file that can't be loaded rather than serve part of it
     try:

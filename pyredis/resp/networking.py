@@ -4,7 +4,7 @@ import socket
 from pyredis.resp.commands import process_command
 from pyredis.resp.db import db_next_deadline, process_key_deletion
 from pyredis.resp.protocol import ProtocolError, _encode_err, try_parse
-from pyredis.resp.rdb import rdb_check_child, rdb_child_running
+from pyredis.resp.rdb import rdb_check_child, rdb_child_running, rdb_cron, rdb_next_cron_ms
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
@@ -38,6 +38,10 @@ def next_timeout_ms() -> int:
             timeout = CHILD_CHECK_INTERVAL_MS
         else:
             timeout = min(timeout, CHILD_CHECK_INTERVAL_MS)
+    # Wake when a save point falls due
+    cron = rdb_next_cron_ms()
+    if cron is not None:
+        timeout = cron if timeout == -1 else min(timeout, cron)
 
     return min(timeout, MAX_POLL_TIMEOUT_MS)
 
@@ -189,6 +193,7 @@ def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
     now = now_ms()
     process_key_deletion(now)
     rdb_check_child()
+    rdb_cron()  # after the check: a save that just finished frees the way for the next
 
 
 def connection_io(

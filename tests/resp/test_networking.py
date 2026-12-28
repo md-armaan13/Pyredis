@@ -41,6 +41,10 @@ class FakeClockTestCase(unittest.TestCase):
     def setUp(self):
         db.g_map.clear()
         db.g_heap.clear()
+        # These tests are about TTL deadlines: no save points (and no pending changes left by
+        # other tests' SETs) that could fall due and wake the loop
+        self.enterContext(mock.patch.object(rdb, "g_save_params", []))
+        self.enterContext(mock.patch.object(rdb, "g_dirty", 0))
         self.now = self.NOW
         for target in ("pyredis.resp.db.now_ms", "pyredis.resp.networking.now_ms"):
             patcher = mock.patch(target, side_effect=lambda: self.now)
@@ -109,6 +113,47 @@ class TestNextTimeoutWithABackgroundSave(FakeClockTestCase):
         self.assertEqual(next_timeout_ms(), 3_600_000)
 
 
+class TestNextTimeoutWithSavePoints(FakeClockTestCase):
+    """The loop wakes when a save point falls due, and not before; with nothing that could fall
+    due without more writes, it sleeps as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.unix = 1_800_000_000.25
+        self.enterContext(mock.patch("pyredis.resp.rdb._unix_now", side_effect=lambda: self.unix))
+        self.enterContext(mock.patch.object(rdb, "g_lastsave", 1_800_000_000))
+        self.enterContext(mock.patch.object(rdb, "g_lastbgsave_ok", True))
+        self.enterContext(mock.patch.object(rdb, "g_child_pid", None))
+        rdb.g_save_params = [(60, 1), (5, 100)]
+
+    def test_not_enough_changes_means_no_wake_up(self):
+        self.assertEqual(next_timeout_ms(), -1)
+
+    def test_wakes_when_the_point_falls_due(self):
+        rdb.g_dirty = 1
+        # due at lastsave + 60 + 1 = second ...061; now is ...000.25
+        self.assertEqual(next_timeout_ms(), 60_750)
+
+    def test_the_soonest_reachable_point_wins(self):
+        rdb.g_dirty = 100
+        self.assertEqual(next_timeout_ms(), 5_750)
+
+    def test_a_sooner_ttl_deadline_still_wins(self):
+        rdb.g_dirty = 1
+        db.db_set(b"k", b"v", 40)
+        self.assertEqual(next_timeout_ms(), 40)
+
+    def test_overdue_means_do_not_sleep(self):
+        rdb.g_dirty = 1
+        self.unix += 120
+        self.assertEqual(next_timeout_ms(), 0)
+
+    def test_while_a_child_runs_the_child_check_rules(self):
+        rdb.g_dirty = 100
+        rdb.g_child_pid = 4242
+        self.assertEqual(next_timeout_ms(), CHILD_CHECK_INTERVAL_MS)
+
+
 class TestProcessTimers(FakeClockTestCase):
     def test_deletes_due_keys(self):
         db.db_set(b"due", b"v", 10)
@@ -123,6 +168,14 @@ class TestProcessTimers(FakeClockTestCase):
             process_timers(select.poll(), {})
             process_timers(select.poll(), {})
         self.assertEqual(check.call_count, 2)
+
+    def test_checks_the_save_points_after_the_child(self):
+        # A save that just finished must be noticed before deciding whether to start another
+        calls = []
+        with mock.patch("pyredis.resp.networking.rdb_check_child", side_effect=lambda: calls.append("check")), \
+             mock.patch("pyredis.resp.networking.rdb_cron", side_effect=lambda: calls.append("cron")):
+            process_timers(select.poll(), {})
+        self.assertEqual(calls, ["check", "cron"])
 
     def test_never_closes_an_idle_connection(self):
         # Redis ships with timeout 0: quiet clients (BLPOP, SUBSCRIBE, replicas) must stay

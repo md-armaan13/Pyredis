@@ -8,7 +8,9 @@ of a key-value pair, and an 8-byte CRC64 checksum at the end. Only string values
 
 import contextlib
 import errno
+import math
 import os
+import re
 import struct
 import time
 import sys
@@ -358,10 +360,22 @@ g_lastsave = int(
 )  # Unix time of the last successful save; startup counts as one
 g_child_pid = None
 g_child_tmp = None
-
+g_dirty = 0
+g_dirty_before_bgsave = 0
+g_lastbgsave_ok = True  # did the last background save succeed (Redis's lastbgsave_status)
+g_lastbgsave_try = 0  # Unix time (s) of the last background save attempt
 
 def rdb_lastsave() -> int:
     return g_lastsave
+
+
+def rdb_add_changes(n: int = 1) -> None:
+    global g_dirty
+    g_dirty += n
+
+
+def rdb_changes() -> int:
+    return g_dirty
 
 
 def _fsync_dir(directory: bytes) -> None:
@@ -384,7 +398,7 @@ def rdb_save(path: bytes) -> None:
 
     Raises RDBError, leaving no temporary file behind, if the file can't be written.
     """
-    global g_lastsave
+    global g_lastsave, g_dirty, g_lastbgsave_ok
     directory = os.path.dirname(path) or b"."
     tmp = os.path.join(directory, b"temp-%d.rdb" % os.getpid())
     data = rdb_dump()
@@ -400,6 +414,8 @@ def rdb_save(path: bytes) -> None:
             os.unlink(tmp)
         raise RDBError(f"can't save to {os.fsdecode(path)}: {e.strerror}") from e
     g_lastsave = int(time.time())
+    g_dirty = 0
+    g_lastbgsave_ok = True
 
 
 def rdb_save_background(path: bytes) -> int:
@@ -409,14 +425,16 @@ def rdb_save_background(path: bytes) -> int:
 
     Raises RDBError if the fork fails.
     """
-    global g_child_pid, g_child_tmp
+    global g_child_pid, g_child_tmp, g_dirty_before_bgsave, g_lastbgsave_ok, g_lastbgsave_try
     if g_child_pid is not None:
         raise RDBError("Background save already in progress")
     sys.stdout.flush()
+    g_lastbgsave_try = int(_unix_now())
 
     try:
         pid = os.fork()
     except OSError as e:
+        g_lastbgsave_ok = False
         raise RDBError(f"can't save in background: fork: {e.strerror}") from e
     if pid == 0:
         code = 1
@@ -431,6 +449,7 @@ def rdb_save_background(path: bytes) -> int:
         g_child_pid = pid
         directory = os.path.dirname(path) or b"."
         g_child_tmp = os.path.join(directory, b"temp-%d.rdb" % g_child_pid)
+        g_dirty_before_bgsave = g_dirty
 
         print(f"Background saving started by pid {pid}", flush=True)
 
@@ -445,13 +464,14 @@ def rdb_check_child() -> bool:
     Returns True if a background save ended during this call. Problems are logged, never
     raised: this runs inside the event loop, where an exception would stop the server.
     """
-    global g_child_pid, g_child_tmp, g_lastsave
+    global g_child_pid, g_child_tmp, g_lastsave, g_dirty, g_lastbgsave_ok
     if g_child_pid is None:
         return False
     try:
         pid, status = os.waitpid(g_child_pid, os.WNOHANG)
     except OSError as e:
         print(f"Background saving error: waitpid: {e.strerror}", flush=True)
+        g_lastbgsave_ok = False
         g_child_pid = g_child_tmp = None
         return True
 
@@ -462,7 +482,10 @@ def rdb_check_child() -> bool:
     if code == 0:
         print("Background saving terminated with success", flush=True)
         g_lastsave = int(time.time())
+        g_dirty -= g_dirty_before_bgsave
+        g_lastbgsave_ok = True
     else:
+        g_lastbgsave_ok = False
         if code > 0:
             print("Background saving error", flush=True)
         else:
@@ -486,3 +509,96 @@ def rdb_child_running() -> bool:
 def rdb_path() -> bytes:
     path = os.path.join(g_config[b"dir"], g_config[b"dbfilename"])
     return path
+
+
+# Save points: (seconds, changes) pairs. The timer starts a BGSAVE once, for any pair, at
+# least `changes` writes have happened and `seconds` have passed since the last save
+
+_SAVE_NUMBER = re.compile(r"[+-]?[0-9]+")  # [0-9] is ASCII only (\d would take any digit)
+
+
+def parse_save_params(text: str) -> list[tuple[int, int]]:
+    """Read the save setting the way Redis's setConfigSaveOption does: "seconds changes"
+    pairs, seconds at least 1 and changes at least 0; "" means no save points.
+
+    Each word is an integer as C's strtoll reads it, using up the whole word: a sign and
+    leading zeros are fine ("+60 01" is 60 1), "1.5", "6_0" or non-ASCII digits are not.
+    Raises ValueError("Invalid save parameters").
+    """
+    words = text.split()  # like Redis: any run of whitespace separates words
+    if len(words) % 2 or not all(_SAVE_NUMBER.fullmatch(w) for w in words):
+        raise ValueError("Invalid save parameters")
+    numbers = [int(w) for w in words]
+    pairs = list(zip(numbers[0::2], numbers[1::2]))
+    if any(seconds < 1 or changes < 0 for seconds, changes in pairs):
+        raise ValueError("Invalid save parameters")
+    return pairs
+
+
+g_save_params: list[tuple[int, int]] = parse_save_params(os.fsdecode(g_config[b"save"]))
+
+
+def rdb_save_params() -> list[tuple[int, int]]:
+    return g_save_params
+
+
+def rdb_set_save_params(text: str) -> None:
+    """Set the save points ("" turns them off). CONFIG GET save shows them tidied, as Redis
+    does ("+60 01" becomes "60 1"). An invalid text raises ValueError and changes nothing."""
+    global g_save_params
+    pairs = parse_save_params(text)
+    g_save_params = pairs
+    g_config[b"save"] = " ".join(f"{seconds} {changes}" for seconds, changes in pairs).encode()
+
+
+# The timer: starting a background save when a save point is reached (part of Redis's serverCron)
+
+BGSAVE_RETRY_DELAY_S = 5  # after a failed background save, wait this long (CONFIG_BGSAVE_RETRY_DELAY)
+
+
+def _unix_now() -> float:
+    return time.time()
+
+
+def _save_point_due(seconds: int) -> int:
+    # The first whole second at which Redis's test passes: "now - lastsave > seconds" and,
+    # after a failed background save, "now - lastbgsave_try > BGSAVE_RETRY_DELAY_S" too
+    due = g_lastsave + seconds + 1
+    if not g_lastbgsave_ok:
+        due = max(due, g_lastbgsave_try + BGSAVE_RETRY_DELAY_S + 1)
+    return due
+
+
+def rdb_cron() -> bool:
+    """Start a background save if a save point is reached; run on every pass of the event
+    loop. A point (seconds, changes) is reached when at least `changes` writes have happened
+    and more than `seconds` whole seconds have passed since the last save. The first point
+    reached wins. Returns True if it tried to start one. Problems are logged, never raised."""
+    if g_child_pid is not None:
+        return False  # one save at a time
+    now = int(_unix_now())
+    for seconds, changes in g_save_params:
+        if g_dirty >= changes and now >= _save_point_due(seconds):
+            print(f"{changes} changes in {seconds} seconds. Saving...", flush=True)
+            try:
+                rdb_save_background(rdb_path())
+            except RDBError as e:
+                print(e, flush=True)
+            return True
+    return False
+
+
+def rdb_next_cron_ms() -> int | None:
+    """How many ms until rdb_cron could start a save, so the loop wakes in time.
+
+    None while a child runs (the loop checks on it every 100 ms anyway), or when no save
+    point can be reached without more writes: a write is handled by the loop, which then
+    asks again, so waiting for one needs no wake-up. Redis wakes 10 times a second whatever
+    happens; this lets an idle Pyredis sleep instead.
+    """
+    if g_child_pid is not None:
+        return None
+    due = min((_save_point_due(s) for s, c in g_save_params if g_dirty >= c), default=None)
+    if due is None:
+        return None
+    return max(0, math.ceil((due - _unix_now()) * 1000))

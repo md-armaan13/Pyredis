@@ -663,6 +663,50 @@ class TestBackgroundSave(SnapshotServerTestCase):
         self.assertEqual(self.call(s, b"BGSAVE"), b"+Background saving started\r\n")  # free again
 
 
+class TestAutomaticSave(SnapshotServerTestCase):
+    """With --save "1 1", a server saves by itself about 2 s after a write, with no client
+    sending anything; then a restart has the key. No write, or --save "", means no file."""
+
+    def start_with(self, *flags: str) -> socket.socket:
+        self.port = free_port()
+        self.proc = launch("--port", str(self.port), "--dir", self.dir, *flags)
+        self.addCleanup(self.stop_server)
+        wait_for_port(self.proc, self.port)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def wait_for_file(self, seconds: float) -> bool:
+        # Watch the disk, not the server: asking the server would wake its loop
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if os.path.exists(os.path.join(self.dir, "dump.rdb")):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_saves_by_itself_and_the_restart_has_the_key(self):
+        s = self.start_with("--save", "1 1")
+        self.assertEqual(self.call(s, b"SET", b"k", b"v"), b"+OK\r\n")
+        self.assertTrue(self.wait_for_file(4), "no automatic save")
+        time.sleep(0.3)  # let the parent notice the child finish
+        self.proc.kill()
+        out, _ = self.proc.communicate(timeout=5)
+        self.assertIn("1 changes in 1 seconds. Saving...", out)
+        self.assertIn("Background saving terminated with success", out)
+        s = self.start_with("--save", "1 1")
+        self.assertEqual(self.call(s, b"GET", b"k"), b"$1\r\nv\r\n")
+
+    def test_no_write_no_save(self):
+        self.start_with("--save", "1 1")
+        self.assertFalse(self.wait_for_file(3))
+
+    def test_save_points_turned_off(self):
+        s = self.start_with("--save", "")
+        self.call(s, b"SET", b"k", b"v")
+        self.assertFalse(self.wait_for_file(3))
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

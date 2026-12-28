@@ -14,6 +14,7 @@ from pyredis.resp.config import g_config
 from pyredis.resp.db import db_get, db_keys, db_set
 from pyredis.resp.rdb import (
     RDBError,
+    rdb_add_changes,
     rdb_child_running,
     rdb_lastsave,
     rdb_path,
@@ -98,6 +99,7 @@ def _set(cmd: list[bytes], data: bytearray) -> None:
         ttl_ms = n * 1000 if unit == b"EX" else n
 
     db_set(key, value, ttl_ms)
+    rdb_add_changes()
     _encode_simple(data, b"OK")
 
 

@@ -562,6 +562,69 @@ class TestBgsave(unittest.TestCase):
         self.assertIn("fork", str(log.call_args.args[0]))
 
 
+class TestChangeCounter(unittest.TestCase):
+    """Redis's server.dirty (INFO: rdb_changes_since_last_save), which the save points will read.
+    Every successful SET counts 1, even with the same value; reads, failed commands and
+    expiry don't; SAVE resets it. Measured on redis-server 8.4."""
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        self.enterContext(mock.patch.object(rdb, "g_dirty", 0))
+        self.enterContext(mock.patch.object(rdb, "g_lastsave", 1000))
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(config.g_config, {b"dir": os.fsencode(tmp), b"dbfilename": b"dump.rdb"}))
+
+    def test_every_successful_set_counts_one(self):
+        run(b"SET", b"a", b"1")
+        run(b"SET", b"a", b"1")  # the same value again still counts
+        run(b"SET", b"b", b"2", b"PX", b"1000")
+        run(b"SET", b"c", b"3", b"EX", b"10")
+        self.assertEqual(rdb.rdb_changes(), 4)
+
+    def test_reads_and_other_commands_dont_count(self):
+        run(b"SET", b"a", b"1")
+        for cmd in [(b"GET", b"a"), (b"GET", b"missing"), (b"KEYS", b"*"), (b"PING",), (b"ECHO", b"x"),
+                    (b"LASTSAVE",), (b"CONFIG", b"GET", b"dir")]:
+            with self.subTest(cmd=cmd):
+                run(*cmd)
+                self.assertEqual(rdb.rdb_changes(), 1)
+
+    def test_a_rejected_set_doesnt_count(self):
+        # Validate first, then change data: a rejected SET changed nothing
+        for cmd in [(b"SET", b"a", b"1", b"FOO"), (b"SET", b"a", b"1", b"PX", b"abc"),
+                    (b"SET", b"a", b"1", b"PX", b"0"), (b"SET", b"a", b"1", b"PX", b"1", b"EX", b"1"), (b"SET", b"a")]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(run(*cmd).startswith(b"-"))
+                self.assertEqual(rdb.rdb_changes(), 0)
+
+    def test_expiry_doesnt_count(self):
+        with mock.patch("pyredis.resp.db.now_ms", return_value=1_000_000):
+            run(b"SET", b"k", b"v", b"PX", b"100")
+        with mock.patch("pyredis.resp.db.now_ms", return_value=1_000_500):
+            run(b"GET", b"k")  # lazy expiry deletes it
+            db.process_key_deletion(1_000_500)
+        self.assertIsNone(db.g_map.lookup(b"k"))
+        self.assertEqual(rdb.rdb_changes(), 1)
+
+    def test_save_resets_it(self):
+        run(b"SET", b"a", b"1")
+        run(b"SET", b"b", b"2")
+        self.assertEqual(run(b"SAVE"), b"+OK\r\n")
+        self.assertEqual(rdb.rdb_changes(), 0)
+        run(b"SET", b"c", b"3")
+        self.assertEqual(rdb.rdb_changes(), 1)
+
+    def test_a_failed_save_keeps_it(self):
+        run(b"SET", b"a", b"1")
+        config.g_config[b"dir"] = b"/nonexistent/dir"
+        with mock.patch("builtins.print"):
+            self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
+        self.assertEqual(rdb.rdb_changes(), 1)
+
+
 class TestPackageLayout(unittest.TestCase):
     """Imports run one way: dispatch -> table -> handlers -> errors. A module importing one
     before it would be a circular import, and which module loads first decides whether a
