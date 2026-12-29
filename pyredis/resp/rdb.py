@@ -10,13 +10,12 @@ import contextlib
 import errno
 import math
 import os
-import re
 import struct
 import time
 import sys
 from dataclasses import dataclass
 
-from pyredis.resp.config import g_config
+from pyredis.resp.config import config_int, g_config
 from pyredis.resp.db import db_items, db_set
 from pyredis.resp.protocol import _parse_int
 
@@ -362,8 +361,11 @@ g_child_pid = None
 g_child_tmp = None
 g_dirty = 0
 g_dirty_before_bgsave = 0
-g_lastbgsave_ok = True  # did the last background save succeed (Redis's lastbgsave_status)
+g_lastbgsave_ok = (
+    True  # did the last background save succeed (Redis's lastbgsave_status)
+)
 g_lastbgsave_try = 0  # Unix time (s) of the last background save attempt
+
 
 def rdb_lastsave() -> int:
     return g_lastsave
@@ -425,7 +427,12 @@ def rdb_save_background(path: bytes) -> int:
 
     Raises RDBError if the fork fails.
     """
-    global g_child_pid, g_child_tmp, g_dirty_before_bgsave, g_lastbgsave_ok, g_lastbgsave_try
+    global \
+        g_child_pid, \
+        g_child_tmp, \
+        g_dirty_before_bgsave, \
+        g_lastbgsave_ok, \
+        g_lastbgsave_try
     if g_child_pid is not None:
         raise RDBError("Background save already in progress")
     sys.stdout.flush()
@@ -514,21 +521,19 @@ def rdb_path() -> bytes:
 # Save points: (seconds, changes) pairs. The timer starts a BGSAVE once, for any pair, at
 # least `changes` writes have happened and `seconds` have passed since the last save
 
-_SAVE_NUMBER = re.compile(r"[+-]?[0-9]+")  # [0-9] is ASCII only (\d would take any digit)
-
 
 def parse_save_params(text: str) -> list[tuple[int, int]]:
     """Read the save setting the way Redis's setConfigSaveOption does: "seconds changes"
     pairs, seconds at least 1 and changes at least 0; "" means no save points.
 
-    Each word is an integer as C's strtoll reads it, using up the whole word: a sign and
-    leading zeros are fine ("+60 01" is 60 1), "1.5", "6_0" or non-ASCII digits are not.
+    Each word is a number as Redis reads config numbers (config_int): a sign and leading
+    zeros are fine ("+60 01" is 60 1); "1.5", "6_0" or non-ASCII digits are not.
     Raises ValueError("Invalid save parameters").
     """
     words = text.split()  # like Redis: any run of whitespace separates words
-    if len(words) % 2 or not all(_SAVE_NUMBER.fullmatch(w) for w in words):
+    numbers = [config_int(w) for w in words]
+    if len(words) % 2 or None in numbers:
         raise ValueError("Invalid save parameters")
-    numbers = [int(w) for w in words]
     pairs = list(zip(numbers[0::2], numbers[1::2]))
     if any(seconds < 1 or changes < 0 for seconds, changes in pairs):
         raise ValueError("Invalid save parameters")
@@ -548,12 +553,16 @@ def rdb_set_save_params(text: str) -> None:
     global g_save_params
     pairs = parse_save_params(text)
     g_save_params = pairs
-    g_config[b"save"] = " ".join(f"{seconds} {changes}" for seconds, changes in pairs).encode()
+    g_config[b"save"] = " ".join(
+        f"{seconds} {changes}" for seconds, changes in pairs
+    ).encode()
 
 
 # The timer: starting a background save when a save point is reached (part of Redis's serverCron)
 
-BGSAVE_RETRY_DELAY_S = 5  # after a failed background save, wait this long (CONFIG_BGSAVE_RETRY_DELAY)
+BGSAVE_RETRY_DELAY_S = (
+    5  # after a failed background save, wait this long (CONFIG_BGSAVE_RETRY_DELAY)
+)
 
 
 def _unix_now() -> float:
@@ -598,7 +607,9 @@ def rdb_next_cron_ms() -> int | None:
     """
     if g_child_pid is not None:
         return None
-    due = min((_save_point_due(s) for s, c in g_save_params if g_dirty >= c), default=None)
+    due = min(
+        (_save_point_due(s) for s, c in g_save_params if g_dirty >= c), default=None
+    )
     if due is None:
         return None
     return max(0, math.ceil((due - _unix_now()) * 1000))

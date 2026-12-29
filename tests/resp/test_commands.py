@@ -658,7 +658,8 @@ class TestInfo(unittest.TestCase):
 
     def test_a_section_is_built_when_asked_for(self):
         # The table holds functions, so the reply shows the state now, not at import time
-        with mock.patch("pyredis.resp.replication.g_role", "slave"):
+        with mock.patch("pyredis.resp.replication.g_master_host", "localhost"), \
+             mock.patch("pyredis.resp.replication.g_master_port", 6379):
             self.assertIn(b"role:slave\r\n", run(b"INFO", b"replication"))
 
 

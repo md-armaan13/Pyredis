@@ -11,6 +11,7 @@ from unittest import mock
 
 from pyredis import __main__ as launcher
 from pyredis.resp import config
+from pyredis.resp.config import config_int
 from pyredis.resp.server import run_server
 from tests.helpers import ROOT, free_port, launch, wait_for_port
 
@@ -140,6 +141,28 @@ class TestSaveOverTheWire(unittest.TestCase):
                 out, err = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn("Invalid save parameters", err)
+
+
+class TestConfigInt(unittest.TestCase):
+    """config_int: a number in a setting, as Redis's config reads one (strtoll/strtol). Used by
+    --save and --replicaof. int() is looser: it takes forms Redis refuses."""
+
+    def test_numbers_redis_accepts(self):
+        for word, n in [("6379", 6379), ("0", 0), ("+06379", 6379), ("-1", -1), ("-0", 0), ("007", 7),
+                        ("99999999999999999999", 99999999999999999999)]:
+            with self.subTest(word=word):
+                self.assertEqual(config_int(word), n)
+
+    def test_forms_int_takes_but_redis_refuses(self):
+        for word in ["6_379", "\u0666\u0663\u0667\u0669", "\uff16\uff13\uff17\uff19", "6379\n", " 6379", "6379 "]:
+            with self.subTest(word=word):
+                int(word)  # Python is happy with it...
+                self.assertIsNone(config_int(word))  # ...Redis isn't
+
+    def test_not_numbers(self):
+        for word in ["", "+", "-", "abc", "1.0", "0x10", "1e3", "60x", "+-1", "--1"]:
+            with self.subTest(word=word):
+                self.assertIsNone(config_int(word))
 
 
 class TestDefaults(unittest.TestCase):

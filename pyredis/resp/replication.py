@@ -1,9 +1,32 @@
 """Replication state, as in Redis's replication.c. Pyredis is a master for now; --replicaof
 (the next stage) will make it a replica."""
 
-g_role = "master"
+from pyredis.resp.config import config_int
+
+g_master_host: str | None = None
+g_master_port: int | None = None
 
 
 def replication_info() -> bytes:
     """INFO's replication section: a heading, then key:value lines, each ending in CRLF."""
-    return f"# Replication\r\nrole:{g_role}\r\n".encode()
+    role = "master" if g_master_host is None else "slave"
+    return f"# Replication\r\nrole:{role}\r\n".encode()
+
+
+def parse_replicaof(text: str) -> tuple[str, int] | None:
+    """Parse --replicaof's argument, which is "host port" or "host"."""
+    parts = text.split()
+    host: str | None = None
+    port: int | None = None
+    if len(parts) != 2:
+        raise ValueError("wrong number of arguments")
+    if parts[0].lower() == "no" and parts[1].lower() == "one":
+        return None
+    try:
+        host = parts[0]
+        port = config_int(parts[1])
+        if port is None or not 0 <= port <= 65535:
+            raise ValueError("Invalid master port")
+        return host, port
+    except ValueError:
+        raise ValueError("invalid master port")
