@@ -2,12 +2,17 @@
 (the next stage) will make it a replica."""
 
 import secrets
+import socket
 from pyredis.resp.config import config_int
+from pyredis.resp.protocol import _encode_array, _encode_bulk
 
+REPL_TIMEOUT_S = 60
 g_master_host: str | None = None
 g_master_port: int | None = None
 g_master_replid: str = secrets.token_hex(20)
 g_master_repl_offset: int = 0
+g_master_sock: socket.socket | None = None
+
 
 def replication_info() -> bytes:
     """INFO's replication section: a heading, then key:value lines, each ending in CRLF."""
@@ -44,3 +49,93 @@ def replication_set_master(replicaof: str | None) -> None:
         g_master_port = None
     else:
         g_master_host, g_master_port = master_data
+
+
+def _send_command(sock: socket.socket, *args) -> None:
+    # Send a command to a client, and wait for its response. The client must be in the
+    # "reading" state, and will be left in the "reading" state. The command is sent as a
+    # RESP array, with the first element being the command name (as a bulk string) and the
+    # rest being the arguments (as bulk strings)
+    data = bytearray()
+    _encode_array(data, len(args))
+    for arg in args:
+        _encode_bulk(data, arg)
+    sock.sendall(data)
+
+
+def _read_line(sock) -> bytes:
+    data = bytearray()
+    while not data.endswith(b"\r\n"):
+        byte = sock.recv(1)
+        if not byte:
+            raise ConnectionError("master closed the connection")
+        data += byte
+    return bytes(data[:-2])
+
+
+def _send_and_read(conn, *args) -> bytes:
+    _send_command(conn, *args)
+    return _read_line(conn)
+
+
+def replication_connect(listening_port: int) -> socket.socket | None:
+    global g_master_sock, g_master_replid, g_master_repl_offset
+    if g_master_host is None:
+        return None
+    print(f"Connecting to master {g_master_host}:{g_master_port}...")
+
+    try:
+        conn = socket.create_connection(
+            (g_master_host, g_master_port), timeout=REPL_TIMEOUT_S
+        )
+        reply = _send_and_read(conn, b"PING")
+        if reply[:1] != b"+":
+            print(f"Error reply to PING from master: {reply.decode(errors='replace')}")
+            conn.close()
+            return None
+        print("Master replied to PING, replication can continue")
+        reply = _send_and_read(
+            conn, b"REPLCONF", b"listening-port", str(listening_port).encode()
+        )
+        if reply[:1] == b"-":
+            print(
+                f"(Non critical) Master does not understand REPLCONF: {reply.decode(errors='replace')}"
+            )
+        reply = _send_and_read(conn, b"REPLCONF", b"capa", b"psync2")
+        if reply[:1] == b"-":
+            print(
+                f"(Non critical) Master does not understand REPLCONF: {reply.decode(errors='replace')}"
+            )
+
+        print("Partial resynchronization not possible (no cached master)")
+        reply = _send_and_read(conn, b"PSYNC", b"?", b"-1")
+        print(f"Master replied to PSYNC: {reply.decode(errors='replace')}")
+        if reply.startswith(b"+FULLRESYNC"):
+            parts = reply.split(b" ")
+            offset = (
+                config_int(parts[2].decode(errors="replace"))
+                if len(parts) == 3
+                else None
+            )
+            if len(parts) == 3 and len(parts[1]) == 40 and offset is not None:
+                g_master_replid, g_master_repl_offset = parts[1].decode(), offset
+                print(
+                    f"Full resync from master: {g_master_replid}:{g_master_repl_offset}"
+                )
+            else:
+                print("Master replied with wrong +FULLRESYNC syntax.")
+        else:
+            print(
+                f"Unexpected reply to PSYNC from master: {reply.decode(errors='replace')}"
+            )
+            conn.close()
+            return None
+        g_master_sock = conn
+        return conn
+
+    except ConnectionError as e:
+        print(f"Unable to connect to MASTER: {e}")
+        return None
+    except OSError as e:
+        print(f"Unable to connect to MASTER: {e}")
+        return None

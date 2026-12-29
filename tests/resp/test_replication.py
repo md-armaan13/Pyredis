@@ -1,13 +1,17 @@
 """Unit tests for pyredis/resp/replication.py: replication state (CodeCrafters replication stages)."""
 
 import os
+import socket
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
 from pyredis.resp import replication
-from tests.helpers import ROOT
+from pyredis.resp.protocol import try_parse
+from tests.helpers import ROOT, free_port
 
 
 REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"  # the example in the CodeCrafters stage
@@ -166,6 +170,250 @@ class TestReplicationIdAndOffset(unittest.TestCase):
             text = replication.replication_info()
         self.assertIn(b"role:slave\r\n", text)
         self.assertIn(b"master_replid:" + replication.g_master_replid.encode() + b"\r\n", text)
+
+
+class FakeMaster:
+    """A listening socket standing in for the master. On a thread it accepts connections,
+    reads one whole command at a time (parsed with the server's own request parser), records
+    it, and answers with the next of `replies`; None hangs up. Then it keeps the link open."""
+
+    REPLID = b"8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
+    HANDSHAKE = [b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + REPLID + b" 0\r\n"]
+
+    def __init__(self, replies: list[bytes | None]):
+        self.replies = replies
+        self.received: list[bytes] = []
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(5)
+        self.server.settimeout(5)
+        self.port = self.server.getsockname()[1]
+        self.conns: list[socket.socket] = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        try:
+            while True:
+                conn, _ = self.server.accept()
+                self.conns.append(conn)
+                conn.settimeout(5)
+                buf = bytearray()
+                for reply in self.replies:
+                    while (parsed := try_parse(buf)) is None:
+                        chunk = conn.recv(1024)
+                        if not chunk:
+                            return
+                        buf += chunk
+                    self.received.append(bytes(buf[: parsed[1]]))
+                    del buf[: parsed[1]]
+                    if reply is None:
+                        conn.close()
+                        break
+                    conn.sendall(reply)
+        except OSError:
+            pass
+
+    def close(self):
+        self.server.close()
+        for c in self.conns:
+            c.close()
+
+
+class HandshakeTestCase(unittest.TestCase):
+    """A replica's handshake with a fake master; shared set-up, no tests of its own."""
+
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(replication, "g_master_sock", None))
+        self.enterContext(mock.patch.object(replication, "g_master_host", None))
+        self.enterContext(mock.patch.object(replication, "g_master_port", None))
+        self.enterContext(mock.patch.object(replication, "g_master_replid", "f" * 40))
+        self.enterContext(mock.patch.object(replication, "g_master_repl_offset", 0))
+        self.enterContext(mock.patch("builtins.print"))
+
+    def master(self, *replies: bytes | None) -> FakeMaster:
+        m = FakeMaster(list(replies) or FakeMaster.HANDSHAKE)
+        self.addCleanup(m.close)
+        replication.g_master_host, replication.g_master_port = "127.0.0.1", m.port
+        return m
+
+    def connect(self):
+        sock = replication.replication_connect(6390)
+        if sock is not None:
+            self.addCleanup(sock.close)
+        return sock
+
+
+class TestHandshakePing(HandshakeTestCase):
+    """Stage GL7: a replica connects to its master and sends PING as a RESP array, then waits
+    for a reply starting with "+" (Redis's syncWithMaster). Blocking, before the event loop."""
+
+    def test_sends_ping_as_a_resp_array(self):
+        m = self.master()
+        self.connect()
+        self.assertEqual(m.received[0], b"*1\r\n$4\r\nPING\r\n")
+
+    def test_a_pong_keeps_the_connection(self):
+        self.master()
+        sock = self.connect()
+        self.assertIsInstance(sock, socket.socket)
+        self.assertIs(replication.g_master_sock, sock)
+
+    def test_exactly_one_connection(self):
+        m = self.master()
+        self.connect()
+        time.sleep(0.2)
+        self.assertEqual(len(m.conns), 1)
+
+    def test_not_a_replica_connects_nowhere(self):
+        self.assertIsNone(self.connect())
+
+    def test_failures_are_logged_and_the_replica_carries_on(self):
+        # Redis keeps running (and retries); raising here would stop the server
+        for label, reply in [("hangs up", None), ("an error reply", b"-ERR not now\r\n")]:
+            with self.subTest(label):
+                self.master(reply, b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n")
+                self.assertIsNone(self.connect())
+                self.assertIsNone(replication.g_master_sock)
+
+    def test_nothing_listening(self):
+        port = free_port()
+        replication.g_master_host, replication.g_master_port = "127.0.0.1", port
+        self.assertIsNone(self.connect())
+
+    def test_the_timeout_is_redis_repl_timeout(self):
+        self.assertEqual(replication.REPL_TIMEOUT_S, 60)
+
+
+class TestHandshakeReplconf(HandshakeTestCase):
+    """Stage EH4: after +PONG, REPLCONF listening-port <our port> and REPLCONF capa psync2,
+    each answered +OK. An error reply to REPLCONF isn't fatal (Redis: "Non critical")."""
+
+    LISTENING_PORT = b"*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n6390\r\n"
+    CAPA = b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n"
+
+    def test_the_handshake_in_order(self):
+        m = self.master()
+        self.connect()
+        self.assertEqual(m.received[:3], [b"*1\r\n$4\r\nPING\r\n", self.LISTENING_PORT, self.CAPA])
+
+    def test_the_listening_port_is_the_one_given(self):
+        m = self.master()
+        sock = replication.replication_connect(16380)
+        self.addCleanup(sock.close)
+        self.assertIn(b"$5\r\n16380\r\n", m.received[1])
+
+    def test_only_capabilities_pyredis_has(self):
+        # psync2 yes; eof would promise reading an RDB stream with an end marker, which Pyredis can't
+        m = self.master()
+        self.connect()
+        self.assertNotIn(b"eof", m.received[2])
+
+    def test_an_error_reply_to_replconf_is_not_fatal(self):
+        for replies in [(b"+PONG\r\n", b"-ERR unknown command\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n"),
+                        (b"+PONG\r\n", b"+OK\r\n", b"-ERR unknown command\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n")]:
+            with self.subTest(replies=replies):
+                self.master(*replies)
+                self.assertIsInstance(self.connect(), socket.socket)
+
+    def test_a_hang_up_midway_leaves_no_master_link(self):
+        for replies in [(b"+PONG\r\n", None), (b"+PONG\r\n", b"+OK\r\n", None),
+                        (b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", None)]:
+            with self.subTest(replies=replies):
+                replication.g_master_sock = None
+                self.master(*replies)
+                self.assertIsNone(self.connect())
+                self.assertIsNone(replication.g_master_sock)  # set only after the whole handshake
+
+
+class TestHandshakePsync(HandshakeTestCase):
+    """Stage JU6: the last step, PSYNC ? -1 ("no history: send me everything"). The master
+    answers +FULLRESYNC <its replid> <its offset>; the RDB file follows the line, unread here."""
+
+    PSYNC = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"
+
+    def test_psync_comes_last(self):
+        m = self.master()
+        self.connect()
+        self.assertEqual(len(m.received), 4)
+        self.assertEqual(m.received[3], self.PSYNC)
+
+    def test_the_masters_id_and_offset_are_taken(self):
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 12\r\n")
+        self.assertIsInstance(self.connect(), socket.socket)
+        self.assertEqual((replication.g_master_replid, replication.g_master_repl_offset), (FakeMaster.REPLID.decode(), 12))
+
+    def test_a_malformed_fullresync_is_logged_not_fatal(self):
+        # Redis: "Master replied with wrong +FULLRESYNC syntax." and carries on
+        for reply in [b"+FULLRESYNC", b"+FULLRESYNC abc 0", b"+FULLRESYNC " + FakeMaster.REPLID + b" x",
+                      b"+FULLRESYNC " + FakeMaster.REPLID + b" 0 extra"]:
+            with self.subTest(reply=reply):
+                replication.g_master_replid, replication.g_master_repl_offset = "f" * 40, 0
+                self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", reply + b"\r\n")
+                self.assertIsInstance(self.connect(), socket.socket)
+                self.assertEqual(replication.g_master_replid, "f" * 40)
+
+    def test_any_other_reply_ends_the_handshake(self):
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"-ERR no\r\n")
+        self.assertIsNone(self.connect())
+        self.assertIsNone(replication.g_master_sock)
+
+    def test_what_follows_the_line_is_left_unread(self):
+        # The RDB file comes straight after +FULLRESYNC, often in the same packet
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n$88\r\n")
+        sock = self.connect()
+        sock.settimeout(2)
+        self.assertEqual(sock.recv(100), b"$88\r\n")
+
+
+class TestCommandAndLine(unittest.TestCase):
+    """_send_command writes a command the way clients send one; _read_line reads one reply line."""
+
+    def pair(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        return a, b
+
+    def test_send_command(self):
+        a, b = self.pair()
+        replication._send_command(a, b"REPLCONF", b"listening-port", b"6380")
+        self.assertEqual(b.recv(200), b"*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n6380\r\n")
+
+    def test_send_command_is_binary_safe(self):
+        a, b = self.pair()
+        replication._send_command(a, b"ECHO", b"a\r\nb")
+        self.assertEqual(b.recv(200), b"*2\r\n$4\r\nECHO\r\n$4\r\na\r\nb\r\n")
+
+    def test_read_line_strips_the_crlf(self):
+        a, b = self.pair()
+        b.sendall(b"+PONG\r\n")
+        self.assertEqual(replication._read_line(a), b"+PONG")
+
+    def test_read_line_waits_for_the_whole_line(self):
+        a, b = self.pair()
+        b.sendall(b"+PO")
+        threading.Timer(0.2, lambda: b.sendall(b"NG\r\n")).start()
+        self.assertEqual(replication._read_line(a), b"+PONG")
+
+    def test_read_line_stops_at_the_first_line(self):
+        # What follows (the RDB file after FULLRESYNC, later) must stay unread
+        a, b = self.pair()
+        b.sendall(b"+FULLRESYNC id 0\r\n$88\r\n")
+        self.assertEqual(replication._read_line(a), b"+FULLRESYNC id 0")
+        self.assertEqual(a.recv(100), b"$88\r\n")
+
+    def test_a_lone_newline_does_not_end_the_line(self):
+        a, b = self.pair()
+        b.sendall(b"+a\nb\r\n")
+        self.assertEqual(replication._read_line(a), b"+a\nb")
+
+    def test_a_hang_up_is_a_connection_error(self):
+        a, b = self.pair()
+        b.sendall(b"+PO")
+        b.close()
+        with self.assertRaises(ConnectionError):
+            replication._read_line(a)
 
 
 if __name__ == "__main__":

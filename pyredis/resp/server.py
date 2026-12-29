@@ -6,7 +6,7 @@ import traceback
 from pyredis.resp.event_loop import run_event_loop
 from pyredis.resp.config import g_config
 from pyredis.resp.rdb import RDBError, rdb_load, rdb_path, rdb_set_save_params
-from pyredis.resp.replication import replication_set_master
+from pyredis.resp.replication import replication_connect, replication_set_master
 
 
 def run_server(
@@ -51,6 +51,12 @@ def run_server(
         print(f"Fatal error loading the DB: {e}. Exiting.", file=sys.stderr)
         raise SystemExit(1) from e
     print(f"DB loaded from disk: {loaded} keys")
+
+    try:
+        conn = replication_connect(port)
+    except ConnectionError as e:
+        print(f"Fatal error connecting to master: {e}. Exiting.")
+        raise SystemExit(1) from e
 
     print(f"Server listening on {host}:{port}")
     run_event_loop(server_socket)

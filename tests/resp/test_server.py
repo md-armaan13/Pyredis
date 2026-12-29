@@ -785,6 +785,63 @@ class TestReplicationStage4IdAndOffset(RespServerTestCase):
         self.assertNotEqual(self.info()[b"master_replid"], first)
 
 
+class TestReplicationStage5Ping(unittest.TestCase):
+    """Replication, stage GL7: started with --replicaof, the server connects to the master
+    (here a socket the test controls) and sends PING as a RESP array; then it serves clients."""
+
+    def setUp(self):
+        self.master = socket.socket()
+        self.master.bind(("127.0.0.1", 0))
+        self.master.listen(5)
+        self.master.settimeout(10)
+        self.addCleanup(self.master.close)
+
+    def start(self) -> tuple:
+        port = free_port()
+        proc = launch("--port", str(port), "--dir", tempfile.mkdtemp(),
+                      "--replicaof", f"localhost {self.master.getsockname()[1]}")
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        return proc, port
+
+    def test_like_the_tester(self):
+        proc, port = self.start()
+        conn, _ = self.master.accept()
+        self.addCleanup(conn.close)
+        conn.settimeout(5)
+        self.assertEqual(recv_exact(conn, 14), b"*1\r\n$4\r\nPING\r\n")
+        conn.sendall(b"+PONG\r\n")
+        # Stage EH4: the two REPLCONFs, with the replica's own --port
+        listening = b"*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$%d\r\n%d\r\n" % (len(str(port)), port)
+        self.assertEqual(recv_exact(conn, len(listening)), listening)
+        conn.sendall(b"+OK\r\n")
+        capa = b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n"
+        self.assertEqual(recv_exact(conn, len(capa)), capa)
+        conn.sendall(b"+OK\r\n")
+        # Stage JU6: PSYNC ? -1
+        psync = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"
+        self.assertEqual(recv_exact(conn, len(psync)), psync)
+        conn.sendall(b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n")
+        # The handshake done, the event loop starts and clients are served
+        wait_for_port(proc, port)
+        s = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"PING"))
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+        self.master.settimeout(0.5)
+        with self.assertRaises(socket.timeout):
+            self.master.accept()  # one connection, no second one
+
+    def test_a_master_that_hangs_up_does_not_stop_the_replica(self):
+        proc, port = self.start()
+        conn, _ = self.master.accept()
+        conn.close()
+        wait_for_port(proc, port)
+        s = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"INFO", b"replication"))
+        self.assertIn(b"role:slave", read_resp(s))
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not
