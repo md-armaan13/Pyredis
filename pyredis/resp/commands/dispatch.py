@@ -4,6 +4,7 @@ words (commandCheckArity)."""
 
 from pyredis.resp.client import Client
 from pyredis.resp.commands.errors import (
+    CommandError,
     unknown_command,
     unknown_subcommand,
     wrong_arity,
@@ -13,25 +14,27 @@ from pyredis.resp.commands.table import COMMANDS
 
 def process_command(c: Client) -> None:
     # Runs the request in c.argv, writing the reply through c.add_reply_*. An empty argv (a
-    # *0 request, or one the protocol framed but couldn't parse) gets no reply, as in Redis
-    argv = c.argv
-    if not argv:
+    # *0 request, or one the protocol framed but couldn't parse) gets no reply, as in Redis.
+    # A refusal, here or in the handler, is a CommandError: whatever the command had written
+    if not c.argv:
         return
-    command = COMMANDS.get(argv[0].lower())
-    if command is None:
-        c.add_reply_error(unknown_command(argv))
-        return
+    try:
+        argv = c.argv
+        command = COMMANDS.get(argv[0].lower())
+        if command is None:
+            raise CommandError(unknown_command(argv))
 
-    if command.subcommands is not None and len(argv) >= 2:
-        sub = command.subcommands.get(argv[1].lower())
-        if sub is None:
-            c.add_reply_error(unknown_subcommand(command.name, argv[1]))
-            return
-        command = sub
+        if command.subcommands is not None and len(argv) >= 2:
+            sub = command.subcommands.get(argv[1].lower())
+            if sub is None:
+                raise CommandError(unknown_subcommand(command.name, argv[1]))
+            command = sub
 
-    argc = len(argv)
-    arity = command.arity
-    if (arity > 0 and argc != arity) or (arity < 0 and argc < -arity):
-        c.add_reply_error(wrong_arity(command.name))
-        return
-    command.handler(c)
+        argc = len(argv)
+        arity = command.arity
+        if (arity > 0 and argc != arity) or (arity < 0 and argc < -arity):
+            raise CommandError(wrong_arity(command.name))
+        command.handler(c)
+    except CommandError as e:
+        c.reply.clear()
+        c.add_reply_error(e.message)

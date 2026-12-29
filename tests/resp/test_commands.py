@@ -1,5 +1,6 @@
 """Unit tests for pyredis/resp/commands/: dispatch, arity, Redis-style error replies, and the handlers."""
 
+import inspect
 import json
 import os
 import socket
@@ -12,7 +13,8 @@ from unittest import mock
 
 from pyredis.resp import config, db, rdb
 from pyredis.resp.client import Client
-from pyredis.resp.commands import process_command
+from pyredis.resp.commands import handlers, process_command
+from pyredis.resp.commands.errors import NOT_AN_INTEGER, CommandError, int_arg
 from pyredis.resp.commands.handlers import _config_get
 from pyredis.resp.commands.table import COMMANDS
 from pyredis.resp.protocol import try_parse
@@ -107,6 +109,67 @@ class TestDispatch(unittest.TestCase):
                 self.assertTrue(reply.endswith(b"\r\n"))
                 if not reply.startswith(b"$"):
                     self.assertEqual(reply.count(b"\r\n"), 1, reply)
+
+
+class TestCommandError(unittest.TestCase):
+    """A refusal is raised, not written: process_command turns a CommandError into the request's
+    only reply, so no handler can answer twice or leave half a reply behind."""
+
+    def run_handler(self, handler) -> bytes:
+        command = COMMANDS[b"ping"]._replace(handler=handler)
+        c = new_client(self, b"PING")
+        with mock.patch.dict(COMMANDS, {b"ping": command}):
+            process_command(c)
+        return bytes(c.reply)
+
+    def test_the_error_is_the_only_reply(self):
+        def refuse(c):
+            raise CommandError("ERR nope")
+
+        self.assertEqual(self.run_handler(refuse), b"-ERR nope\r\n")
+
+    def test_it_replaces_whatever_the_command_had_written(self):
+        def half_then_refuse(c):
+            c.add_reply_array_len(2)
+            c.add_reply_bulk(b"first")
+            raise CommandError("ERR changed my mind")
+
+        self.assertEqual(self.run_handler(half_then_refuse), b"-ERR changed my mind\r\n")
+
+    def test_the_message_cannot_forge_a_second_reply(self):
+        def refuse(c):
+            raise CommandError("ERR a\r\n+OK")
+
+        self.assertEqual(self.run_handler(refuse), b"-ERR a  +OK\r\n")
+
+    def test_other_exceptions_are_not_swallowed(self):
+        # The read loop answers those with "-ERR internal error" (test_networking)
+        def crash(c):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            self.run_handler(crash)
+
+    def test_no_handler_writes_an_error_reply_itself(self):
+        # The rule that makes "exactly one reply" hold: handlers raise, dispatch writes
+        self.assertNotIn("add_reply_error", inspect.getsource(handlers))
+
+
+class TestIntArg(unittest.TestCase):
+    """int_arg: Redis's getLongLongFromObjectOrReply. A strict int64 or CommandError."""
+
+    def test_accepts_strict_int64(self):
+        for word, n in [(b"0", 0), (b"-1", -1), (b"42", 42), (b"9223372036854775807", 2**63 - 1),
+                        (b"-9223372036854775808", -(2**63))]:
+            with self.subTest(word=word):
+                self.assertEqual(int_arg(word), n)
+
+    def test_refuses_anything_else_with_redis_message(self):
+        for word in (b"", b"abc", b"+1", b"007", b"-0", b" 1", b"1 ", b"1_000", b"1.5", b"9223372036854775808"):
+            with self.subTest(word=word):
+                with self.assertRaises(CommandError) as cm:
+                    int_arg(word)
+                self.assertEqual(cm.exception.message, NOT_AN_INTEGER)
 
 
 class TestUnknownCommand(unittest.TestCase):

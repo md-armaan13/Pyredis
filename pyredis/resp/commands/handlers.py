@@ -1,14 +1,17 @@
 """Command handlers. Each gets one argument, the client that sent the request, like Redis's
 xxxCommand(client *c): the request is c.argv (c.argv[0] is the command's name, its arity
-already checked by dispatch.py), and the reply goes through c.add_reply_*."""
+already checked by dispatch.py), and the reply goes through c.add_reply_*. A handler refuses
+a request by raising CommandError (errors.py), never by writing an error reply itself."""
 
 import os
 
 from pyredis.resp.client import Client
 from pyredis.resp.commands.errors import (
     BGSAVE_IN_PROGRESS,
+    CommandError,
     NOT_AN_INTEGER,
     SYNTAX_ERROR,
+    int_arg,
     invalid_expire_time,
     unrecognized_replconf_option,
     wrong_arity,
@@ -40,14 +43,14 @@ def _ping(c: Client) -> None:
     elif len(c.argv) == 2:
         c.add_reply_bulk(c.argv[1])
     else:
-        c.add_reply_error(wrong_arity("ping"))
+        raise CommandError(wrong_arity("ping"))
 
 
 def _echo(c: Client) -> None:
     if len(c.argv) == 2:
         c.add_reply_bulk(c.argv[1])
     else:
-        c.add_reply_error(wrong_arity("echo"))
+        raise CommandError(wrong_arity("echo"))
 
 
 def _get(c: Client) -> None:
@@ -72,30 +75,23 @@ def _set(c: Client) -> None:
         if word in (b"PX", b"EX"):
             if unit is not None and unit != word:
                 # PX and EX together. The same one twice is allowed: the last one wins
-                c.add_reply_error(SYNTAX_ERROR)
-                return
+                raise CommandError(SYNTAX_ERROR)
             if i + 1 == len(c.argv):
                 # PX or EX with no number after it
-                c.add_reply_error(SYNTAX_ERROR)
-                return
+                raise CommandError(SYNTAX_ERROR)
             unit = word
             raw = c.argv[i + 1]
             i += 2
         else:
-            c.add_reply_error(SYNTAX_ERROR)
-            return
+            raise CommandError(SYNTAX_ERROR)
 
     ttl_ms = None
     if unit is not None:
         # 2. The number: a strict int64
-        n = _parse_int(raw)
-        if n is None:
-            c.add_reply_error(NOT_AN_INTEGER)
-            return
+        n = int_arg(raw)
         # 3. The time: positive, and EX seconds must still fit in int64 once in ms
         if n <= 0 or (unit == b"EX" and n > INT64_MAX // 1000):
-            c.add_reply_error(invalid_expire_time("set"))
-            return
+            raise CommandError(invalid_expire_time("set"))
         ttl_ms = n * 1000 if unit == b"EX" else n
 
     db_set(key, value, ttl_ms)
@@ -134,14 +130,12 @@ def _save(c: Client) -> None:
     # SAVE: write the snapshot now, in this thread, so no other client is answered until it's
     # done. Like Redis, a failure is logged and the client only gets "-ERR"
     if rdb_child_running():
-        c.add_reply_error(BGSAVE_IN_PROGRESS)
-        return
+        raise CommandError(BGSAVE_IN_PROGRESS)
     try:
         rdb_save(rdb_path())
     except RDBError as e:
         print(f"Failed saving the DB: {e}")
-        c.add_reply_error("ERR")
-        return
+        raise CommandError("ERR") from e
     c.add_reply_simple(b"OK")
 
 
@@ -153,20 +147,21 @@ def _bgsave(c: Client) -> None:
     # BGSAVE [SCHEDULE]: fork a child that writes the snapshot; the parent replies at once.
     # In Redis, SCHEDULE only matters while an AOF rewrite runs (the save waits for it).
     # Pyredis has no other kind of child, so SCHEDULE is accepted and changes nothing
-    if not (len(c.argv) == 1 or (len(c.argv) == 2 and c.argv[1].lower() == b"schedule")):
-        c.add_reply_error(SYNTAX_ERROR)  # checked first, as in Redis, even during a save
-        return
+    if not (
+        len(c.argv) == 1 or (len(c.argv) == 2 and c.argv[1].lower() == b"schedule")
+    ):
+        raise CommandError(
+            SYNTAX_ERROR
+        )  # checked first, as in Redis, even during a save
 
     if rdb_child_running():
-        c.add_reply_error(BGSAVE_IN_PROGRESS)
-        return
+        raise CommandError(BGSAVE_IN_PROGRESS)
 
     try:
         rdb_save_background(rdb_path())
     except RDBError as e:
         print(e)  # "can't save in background: fork: ..."
-        c.add_reply_error("ERR")
-        return
+        raise CommandError("ERR") from e
     c.add_reply_simple(b"Background saving started")
 
 
@@ -189,26 +184,20 @@ def _info(c: Client) -> None:
 
 def _replconf(c: Client) -> None:
     if len(c.argv) % 2 == 0:
-        c.add_reply_error(SYNTAX_ERROR)
-        return
+        raise CommandError(SYNTAX_ERROR)
 
     for i in range(1, len(c.argv), 2):
         word, value = c.argv[i], c.argv[i + 1]
         name = word.lower()
         if name not in (b"capa", b"listening-port"):
-            c.add_reply_error(unrecognized_replconf_option(word))
-            return
+            raise CommandError(unrecognized_replconf_option(word))
         if name == b"listening-port":
-            value = _parse_int(value)
-            if value is None:
-                c.add_reply_error(NOT_AN_INTEGER)
-                return
+            value = int_arg(value)
 
         elif name == b"capa":
             pass
         else:
-            c.add_reply_error(unrecognized_replconf_option(word))
-            return
+            raise CommandError(unrecognized_replconf_option(word))
     c.add_reply_simple(b"OK")
 
 
@@ -220,8 +209,7 @@ def _psync(c: Client) -> None:
     repl_offset = _parse_int(c.argv[2])
     if repl_offset is None:
         print("Replica asks for synchronization but with a wrong offset")
-        c.add_reply_error(NOT_AN_INTEGER)
-        return
+        raise CommandError(NOT_AN_INTEGER)
 
     if replication_try_partial(replid, repl_offset):
         c.add_reply_simple(replication_continue_reply())

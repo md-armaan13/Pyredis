@@ -155,6 +155,8 @@ class TestSaveOverTheWire(unittest.TestCase):
         for value in ["3600", "0 1", "60 -1", "abc 1"]:
             with self.subTest(value=value):
                 proc = launch("--port", str(free_port()), "--dir", tempfile.mkdtemp(), "--save", value)
+                # If the server wrongly keeps running, communicate times out: kill it anyway
+                self.addCleanup(lambda p=proc: (p.poll() is None and p.kill(), p.communicate(timeout=5)))
                 out, err = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn("Invalid save parameters", err)
