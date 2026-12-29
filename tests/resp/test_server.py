@@ -707,6 +707,20 @@ class TestAutomaticSave(SnapshotServerTestCase):
         self.assertFalse(self.wait_for_file(3))
 
 
+class TestReplicationStage2Info(RespServerTestCase):
+    """Replication, stage YE5: started with --port, the server answers "info replication"
+    (sent lower case, as redis-cli sends it) with a bulk string holding role:master."""
+
+    def test_info_replication_like_the_tester(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"info", b"replication"))
+        reply = read_resp(s)
+        self.assertTrue(reply.startswith(b"$"), reply)
+        lines = reply.split(b"\r\n")[1:]
+        self.assertIn(b"role:master", lines)
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

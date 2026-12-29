@@ -381,7 +381,7 @@ class TestTable(unittest.TestCase):
     def test_arities_match_redis(self):
         # From COMMAND INFO on redis-server 8.4
         expected = {
-            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1,
+            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1, "info": -1,
             "config": -2, "config|get": -3,
         }
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
@@ -623,6 +623,43 @@ class TestChangeCounter(unittest.TestCase):
         with mock.patch("builtins.print"):
             self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
         self.assertEqual(rdb.rdb_changes(), 1)
+
+
+class TestInfo(unittest.TestCase):
+    """INFO [section ...]: one bulk string. Replies recorded from redis-server 8.4, as far as
+    Pyredis has sections (only replication, with only role, for stage YE5)."""
+
+    REPLICATION = b"$28\r\n# Replication\r\nrole:master\r\n\r\n"
+
+    def test_replication(self):
+        self.assertEqual(run(b"INFO", b"replication"), self.REPLICATION)
+
+    def test_section_names_are_case_insensitive(self):
+        for name in (b"REPLICATION", b"Replication", b"rEpLiCaTiOn"):
+            with self.subTest(name=name):
+                self.assertEqual(run(b"INFO", name), self.REPLICATION)
+
+    def test_no_section_named_means_every_section(self):
+        self.assertEqual(run(b"INFO"), self.REPLICATION)
+
+    def test_an_unknown_section_is_an_empty_string_not_an_error(self):
+        self.assertEqual(run(b"INFO", b"nosuchsection"), b"$0\r\n\r\n")
+
+    def test_unknown_names_are_skipped_and_repeats_count_once(self):
+        self.assertEqual(run(b"INFO", b"nosuchsection", b"replication", b"REPLICATION"), self.REPLICATION)
+
+    def test_sections_come_in_table_order_with_a_blank_line_between(self):
+        # Redis answers INFO replication persistence with Persistence first: its own order
+        sections = [(b"first", lambda: b"# First\r\na:1\r\n"), (b"second", lambda: b"# Second\r\nb:2\r\n")]
+        with mock.patch("pyredis.resp.commands.handlers.INFO_SECTIONS", sections):
+            body = b"# First\r\na:1\r\n\r\n# Second\r\nb:2\r\n"
+            self.assertEqual(run(b"INFO", b"second", b"first"), b"$%d\r\n%s\r\n" % (len(body), body))
+            self.assertEqual(run(b"INFO"), b"$%d\r\n%s\r\n" % (len(body), body))
+
+    def test_a_section_is_built_when_asked_for(self):
+        # The table holds functions, so the reply shows the state now, not at import time
+        with mock.patch("pyredis.resp.replication.g_role", "slave"):
+            self.assertIn(b"role:slave\r\n", run(b"INFO", b"replication"))
 
 
 class TestPackageLayout(unittest.TestCase):

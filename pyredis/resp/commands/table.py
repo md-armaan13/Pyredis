@@ -12,6 +12,7 @@ from pyredis.resp.commands.handlers import (
     _config_get,
     _echo,
     _get,
+    _info,
     _keys,
     _lastsave,
     _ping,
@@ -38,6 +39,7 @@ COMMANDS: dict[bytes, Command] = {
     b"save": Command("save", _save, 1),
     b"lastsave": Command("lastsave", _lastsave, 1),
     b"bgsave": Command("bgsave", _bgsave, -1),
+    b"info": Command("info", _info, -1),
     b"config": Command(
         "config",
         None,

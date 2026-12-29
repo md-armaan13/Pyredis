@@ -21,6 +21,7 @@ from pyredis.resp.rdb import (
     rdb_save,
     rdb_save_background,
 )
+from pyredis.resp.replication import replication_info
 from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import (
     INT64_MAX,
@@ -154,7 +155,9 @@ def _bgsave(cmd: list[bytes], data: bytearray) -> None:
     # In Redis, SCHEDULE only matters while an AOF rewrite runs (the save waits for it).
     # Pyredis has no other kind of child, so SCHEDULE is accepted and changes nothing
     if not (len(cmd) == 1 or (len(cmd) == 2 and cmd[1].lower() == b"schedule")):
-        _encode_err(data, SYNTAX_ERROR)  # checked first, as in Redis, even during a save
+        _encode_err(
+            data, SYNTAX_ERROR
+        )  # checked first, as in Redis, even during a save
         return
 
     if rdb_child_running():
@@ -168,3 +171,20 @@ def _bgsave(cmd: list[bytes], data: bytearray) -> None:
         _encode_err(data, "ERR")
         return
     _encode_simple(data, b"Background saving started")
+
+
+# INFO's sections, in the order Redis prints them. Each entry holds the function, not its
+# text, so a section is built only when asked for and shows the state at that moment
+INFO_SECTIONS = [
+    (b"replication", replication_info),
+]
+
+
+def _info(cmd: list[bytes], data: bytearray) -> None:
+    # INFO [section ...]: one bulk string of "key:value" lines under "# Section" headings.
+    # No section named means every one; names are case-insensitive; unknown names are
+    # skipped (none known gives an empty string). Sections come in Redis's order, not the
+    # order asked, with a blank line between them
+    wanted = {name.lower() for name in cmd[1:]}
+    parts = [make() for name, make in INFO_SECTIONS if not wanted or name in wanted]
+    _encode_bulk(data, b"\r\n".join(parts))
