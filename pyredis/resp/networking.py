@@ -1,9 +1,10 @@
 import select
 import socket
 
+from pyredis.resp.client import STATE_DELETE, STATE_READ, STATE_WRITE, Client
 from pyredis.resp.commands import process_command
 from pyredis.resp.db import db_next_deadline, process_key_deletion
-from pyredis.resp.protocol import ProtocolError, _encode_err, try_parse
+from pyredis.resp.protocol import ProtocolError, try_parse
 from pyredis.resp.rdb import (
     rdb_check_child,
     rdb_child_running,
@@ -16,22 +17,6 @@ MAX_WBUF = 64 * 1024  # 64 KiB
 MAX_POLL_TIMEOUT_MS = (1 << 31) - 1
 TCP_KEEPALIVE_S = 300  # Redis's tcp-keepalive default
 CHILD_CHECK_INTERVAL_MS = 100
-STATE_READ = 0
-STATE_WRITE = 1
-STATE_DELETE = 2
-
-
-class Conn:
-    def __init__(self, con_socket: socket.socket):
-        self.con_socket = con_socket
-        self.fd = con_socket.fileno()
-        self.state = STATE_READ
-        self.rbuf = bytearray()
-        self.wbuf = bytearray()
-        self.wbuf_sent = 0
-        self.is_replica = False
-        self.listening_port: int | None = None
-        self.ack_offset = 0
 
 
 def next_timeout_ms() -> int:
@@ -54,7 +39,7 @@ def next_timeout_ms() -> int:
     return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 
-def close_conn(conn: Conn, poller: select.poll, connections: dict[int, Conn]) -> None:
+def close_conn(conn: Client, poller: select.poll, connections: dict[int, Client]) -> None:
     poller.unregister(conn.fd)
     conn.con_socket.close()
     del connections[conn.fd]
@@ -80,7 +65,7 @@ def _enable_keepalive(sock: socket.socket, interval: int = TCP_KEEPALIVE_S) -> N
         sock.setsockopt(socket.IPPROTO_TCP, cnt_opt, 3)
 
 
-def fill_buffer(conn: Conn) -> bool:
+def fill_buffer(conn: Client) -> bool:
     """
     Returns True if bytes arrived. Returns False if none are waiting, or if the client
     closed: the caller has already answered every request read before this call.
@@ -102,7 +87,7 @@ def fill_buffer(conn: Conn) -> bool:
 
 
 def accept_new_connection(
-    server_socket: socket.socket, poller: select.poll, connections: dict[int, Conn]
+    server_socket: socket.socket, poller: select.poll, connections: dict[int, Client]
 ):
     try:
         # accept the connection
@@ -116,7 +101,7 @@ def accept_new_connection(
         # mark it non-blocking
         con_socket.setblocking(False)
 
-        conn = Conn(con_socket)
+        conn = Client(con_socket)
 
         connections[conn.fd] = conn
 
@@ -129,7 +114,7 @@ def accept_new_connection(
             print("Accept error:", e)
 
 
-def flush_buffer(conn: Conn):
+def flush_buffer(conn: Client):
     # Keep sending until wbuf is empty or the kernel send buffer is full
     while conn.wbuf_sent < len(conn.wbuf):
         try:
@@ -148,7 +133,7 @@ def flush_buffer(conn: Conn):
     conn.wbuf.clear()
 
 
-def process_read_buffer(conn: Conn):
+def process_read_buffer(conn: Client):
     while True:
         if len(conn.wbuf) - conn.wbuf_sent > MAX_WBUF:
             print("Write buffer exceeds maximum allowed size")
@@ -165,24 +150,27 @@ def process_read_buffer(conn: Conn):
             break
         cmd, consumed = parsed
 
-        # Execute the Command
-        data = bytearray()
+        # Execute the Command. Its reply collects in conn.reply first: if the command raises,
+        # whatever it had written is dropped and the client gets one error instead
+        conn.argv = cmd or []
+        conn.reply.clear()
         try:
-            process_command(cmd, data)
+            process_command(conn)
         except Exception as e:
             print("Command error", e)
-            data.clear()
-            _encode_err(data, "ERR internal error")
+            conn.reply.clear()
+            conn.add_reply_error("ERR internal error")
 
         del conn.rbuf[:consumed]  # Remove processed data from rbuf
-        conn.wbuf.extend(data)
+        conn.wbuf.extend(conn.reply)
+        conn.reply.clear()
 
     # All replies for this batch are buffered, switch to write if there is anything to send
     if conn.wbuf:
         conn.state = STATE_WRITE
 
 
-def process_and_flush(conn: Conn):
+def process_and_flush(conn: Client):
 
     # while is here in order to process more data in rbuf if there is any
     # write a data in wbuf if there is any
@@ -197,7 +185,7 @@ def process_and_flush(conn: Conn):
         # and no POLLIN will come for them, so loop and process them now
 
 
-def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
+def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
     now = now_ms()
     process_key_deletion(now)
     rdb_check_child()
@@ -205,7 +193,7 @@ def process_timers(poller: select.poll, connections: dict[int, Conn]) -> None:
 
 
 def connection_io(
-    conn: Conn, event: int, poller: select.poll, connections: dict[int, Conn]
+    conn: Client, event: int, poller: select.poll, connections: dict[int, Client]
 ):
 
     # since event is a bit mask, and it can be combination of events, we need to check each event

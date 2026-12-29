@@ -1,8 +1,8 @@
 import select
 import socket
 
+from pyredis.resp.client import Client
 from pyredis.resp.networking import (
-    Conn,
     accept_new_connection,
     connection_io,
     next_timeout_ms,
@@ -18,7 +18,7 @@ def run_event_loop(server_socket: socket.socket):
     poller.register(server_socket, select.POLLIN)
 
     # Connection dictionary to keep track of active connections
-    connections: dict[int, Conn] = {}
+    connections: dict[int, Client] = {}
 
     while True:
         # Polling for events

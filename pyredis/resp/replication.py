@@ -86,6 +86,7 @@ def replication_connect(listening_port: int) -> socket.socket | None:
         return None
     print(f"Connecting to master {g_master_host}:{g_master_port}...")
 
+    conn = None  # so a failure before the connection exists has nothing to close
     try:
         conn = socket.create_connection(
             (g_master_host, g_master_port), timeout=REPL_TIMEOUT_S
@@ -135,11 +136,10 @@ def replication_connect(listening_port: int) -> socket.socket | None:
         g_master_sock = conn
         return conn
 
-    except ConnectionError as e:
-        print(f"Unable to connect to MASTER: {e}")
-        return None
     except OSError as e:
         print(f"Unable to connect to MASTER: {e}")
+        if conn is not None:
+            conn.close()
         return None
 
 
@@ -148,10 +148,20 @@ def replication_fullresync_reply() -> bytes:
     return f"FULLRESYNC {g_master_replid} {g_master_repl_offset}".encode()
 
 
-def replication_sync_reply() -> bytes:
-    """The text of the ++CONTINUE reply: this server's replication ID and offset, read now."""
-    return f"+CONTINUE {g_master_replid}".encode()
+def replication_continue_reply() -> bytes:
+    """The text of the +CONTINUE reply: this server's replication ID, read now."""
+    return f"CONTINUE {g_master_replid}".encode()
 
 
-def get_g_master_replid() -> str:
-    return g_master_replid
+def replication_try_partial(replid: bytes, offset: int) -> bool:
+    """Can a replica continue from offset instead of loading a whole new RDB file?
+
+    Redis's masterTryPartialResynchronization: only if it names our history and the bytes
+    from offset on are still in the backlog. The ID is compared as bytes: it came from a
+    client, so it may not be valid UTF-8.
+    """
+    if replid != g_master_replid.encode():
+        return False
+    # The backlog check goes here (first_byte_offset <= offset <= first_byte_offset +
+    # histlen). Pyredis has no backlog yet, so nothing can be resent from offset
+    return False

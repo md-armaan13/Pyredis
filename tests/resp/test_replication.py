@@ -172,6 +172,38 @@ class TestReplicationIdAndOffset(unittest.TestCase):
         self.assertIn(b"master_replid:" + replication.g_master_replid.encode() + b"\r\n", text)
 
 
+class TestPsyncReplies(unittest.TestCase):
+    """Stage VM3, the master's side: the texts of +FULLRESYNC and +CONTINUE (the handler adds
+    the "+" and CRLF), and whether a replica may continue (masterTryPartialResynchronization)."""
+
+    REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(replication, "g_master_replid", self.REPLID))
+        self.enterContext(mock.patch.object(replication, "g_master_repl_offset", 0))
+
+    def test_fullresync_names_the_id_and_offset(self):
+        self.assertEqual(replication.replication_fullresync_reply(), b"FULLRESYNC " + self.REPLID.encode() + b" 0")
+        with mock.patch.object(replication, "g_master_repl_offset", 87):
+            self.assertEqual(replication.replication_fullresync_reply(), b"FULLRESYNC " + self.REPLID.encode() + b" 87")
+
+    def test_continue_names_the_id_without_a_plus(self):
+        self.assertEqual(replication.replication_continue_reply(), b"CONTINUE " + self.REPLID.encode())
+
+    def test_another_history_cannot_continue(self):
+        for replid in (b"?", b"0" * 40, self.REPLID.encode()[:-1], self.REPLID.encode() + b"0", b""):
+            with self.subTest(replid=replid):
+                self.assertFalse(replication.replication_try_partial(replid, 1))
+
+    def test_our_own_history_cannot_continue_without_a_backlog(self):
+        for offset in (0, 1, 5000, -7):
+            with self.subTest(offset=offset):
+                self.assertFalse(replication.replication_try_partial(self.REPLID.encode(), offset))
+
+    def test_an_id_that_is_not_utf8_is_not_a_crash(self):
+        self.assertFalse(replication.replication_try_partial(b"\xff\xfe", 1))
+
+
 class FakeMaster:
     """A listening socket standing in for the master. On a thread it accepts connections,
     reads one whole command at a time (parsed with the server's own request parser), records
@@ -283,6 +315,35 @@ class TestHandshakePing(HandshakeTestCase):
 
     def test_the_timeout_is_redis_repl_timeout(self):
         self.assertEqual(replication.REPL_TIMEOUT_S, 60)
+
+    def test_a_failed_handshake_closes_its_socket(self):
+        # Redis's cancelReplicationHandshake closes the link on every failure; once the replica
+        # retries every second, a leaked socket per attempt would run out of descriptors
+        made = []
+        real = socket.create_connection
+
+        def spy(*args, **kwargs):
+            made.append(real(*args, **kwargs))
+            return made[-1]
+
+        self.enterContext(mock.patch.object(replication.socket, "create_connection", spy))
+        self.enterContext(mock.patch.object(replication, "REPL_TIMEOUT_S", 0.3))
+        failures = {
+            "hangs up before PONG": (None,),
+            "an error reply to PING": (b"-ERR not now\r\n",),
+            "hangs up after PONG": (b"+PONG\r\n", None),
+            "hangs up after the first REPLCONF": (b"+PONG\r\n", b"+OK\r\n", None),
+            "hangs up before the PSYNC reply": (b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", None),
+            "a wrong PSYNC reply": (b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+WHAT\r\n"),
+            "goes silent (timeout)": (b"+PONG\r\n",),
+        }
+        for label, replies in failures.items():
+            with self.subTest(label):
+                made.clear()
+                self.master(*replies)
+                self.assertIsNone(self.connect())
+                self.assertEqual(len(made), 1)
+                self.assertEqual(made[0].fileno(), -1, "the socket was left open")
 
 
 class TestHandshakeReplconf(HandshakeTestCase):

@@ -870,6 +870,46 @@ class TestReplicationStage8Replconf(RespServerTestCase):
             s.recv(10)  # nothing more: one reply per command
 
 
+class TestReplicationStage9Psync(RespServerTestCase):
+    """Replication, stage VM3: after the handshake the tester sends PSYNC ? -1 and expects
+    +FULLRESYNC <REPL_ID> 0, where REPL_ID is the master's own ID from INFO replication."""
+
+    def connect(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def master_replid(self) -> bytes:
+        s = self.connect()
+        s.sendall(resp_cmd(b"INFO", b"replication"))
+        fields = dict(l.split(b":", 1) for l in read_resp(s).split(b"\r\n")[1:] if b":" in l)
+        return fields[b"master_replid"]
+
+    def test_like_the_tester(self):
+        s = self.connect()
+        for command, reply in [((b"PING",), b"+PONG\r\n"),
+                               ((b"REPLCONF", b"listening-port", str(self.port).encode()), b"+OK\r\n"),
+                               ((b"REPLCONF", b"capa", b"psync2"), b"+OK\r\n")]:
+            s.sendall(resp_cmd(*command))
+            self.assertEqual(recv_line(s), reply)
+        s.sendall(resp_cmd(b"PSYNC", b"?", b"-1"))
+        self.assertEqual(recv_line(s), b"+FULLRESYNC " + self.master_replid() + b" 0\r\n")
+
+    def test_a_pyredis_replica_adopts_this_masters_id(self):
+        # Both halves of the handshake are Pyredis: the replica's INFO shows the master's ID
+        replica_port = free_port()
+        replica = launch("--port", str(replica_port), "--dir", tempfile.mkdtemp(),
+                         "--replicaof", f"127.0.0.1 {self.port}")
+        self.addCleanup(lambda: (replica.poll() is None and replica.kill(), replica.communicate(timeout=5)))
+        wait_for_port(replica, replica_port)
+        s = socket.create_connection(("127.0.0.1", replica_port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"INFO", b"replication"))
+        lines = read_resp(s).split(b"\r\n")
+        self.assertIn(b"role:slave", lines)
+        self.assertIn(b"master_replid:" + self.master_replid(), lines)
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

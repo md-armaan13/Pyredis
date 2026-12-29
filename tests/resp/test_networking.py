@@ -12,11 +12,12 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import db, networking, rdb
+from pyredis.resp.client import Client
+from pyredis.resp.commands.table import COMMANDS
 from pyredis.resp.networking import (
     CHILD_CHECK_INTERVAL_MS,
     MAX_POLL_TIMEOUT_MS,
     TCP_KEEPALIVE_S,
-    Conn,
     _enable_keepalive,
     next_timeout_ms,
     process_timers,
@@ -182,12 +183,57 @@ class TestProcessTimers(FakeClockTestCase):
         client, server = tcp_pair()
         self.addCleanup(client.close)
         self.addCleanup(server.close)
-        conn = Conn(server)
+        conn = Client(server)
         connections = {conn.fd: conn}
         self.now += 3_600_000  # an hour of silence
         process_timers(select.poll(), connections)
         self.assertEqual(connections, {conn.fd: conn})
         self.assertNotEqual(server.fileno(), -1, "the idle connection's socket was closed")
+
+
+class TestEachRequestKnowsItsClient(unittest.TestCase):
+    def test_pipelined_requests_from_two_clients_reach_their_handlers_with_their_own_client(self):
+        # The read loop passes its Client down, as Redis passes client *c to every command
+        seen = []
+        command = COMMANDS[b"echo"]._replace(handler=lambda c: seen.append((c, c.argv[1])))
+        conns = []
+        for _ in range(2):
+            client, server = tcp_pair()
+            self.addCleanup(client.close)
+            self.addCleanup(server.close)
+            conns.append(Client(server))
+        conns[0].rbuf += b"*2\r\n$4\r\nECHO\r\n$1\r\na\r\n*2\r\n$4\r\nECHO\r\n$1\r\nb\r\n"
+        conns[1].rbuf += b"*2\r\n$4\r\nECHO\r\n$1\r\nc\r\n"
+        with mock.patch.dict(COMMANDS, {b"echo": command}):
+            networking.process_read_buffer(conns[0])
+            networking.process_read_buffer(conns[1])
+        self.assertEqual(seen, [(conns[0], b"a"), (conns[0], b"b"), (conns[1], b"c")])
+
+    def client(self) -> Client:
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        return Client(server)
+
+    def test_pipelined_replies_reach_wbuf_in_order(self):
+        c = self.client()
+        c.rbuf += b"*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nECHO\r\n$2\r\nhi\r\n"
+        networking.process_read_buffer(c)
+        self.assertEqual(c.wbuf, b"+PONG\r\n$2\r\nhi\r\n")
+        self.assertEqual(c.reply, b"")
+
+    def test_a_command_that_raises_gets_one_error_instead_of_half_a_reply(self):
+        def half_then_crash(c):
+            c.add_reply_array_len(2)
+            c.add_reply_bulk(b"first")
+            raise RuntimeError("boom")
+
+        command = COMMANDS[b"echo"]._replace(handler=half_then_crash)
+        c = self.client()
+        c.rbuf += b"*2\r\n$4\r\nECHO\r\n$1\r\nx\r\n*1\r\n$4\r\nPING\r\n"
+        with mock.patch.dict(COMMANDS, {b"echo": command}), mock.patch("builtins.print"):
+            networking.process_read_buffer(c)
+        self.assertEqual(c.wbuf, b"-ERR internal error\r\n+PONG\r\n")
 
 
 class TestActiveExpiryInARunningServer(unittest.TestCase):

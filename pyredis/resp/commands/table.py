@@ -7,6 +7,7 @@ and process_command looks one level down, as Redis's lookupCommand does.
 from collections.abc import Callable
 from typing import NamedTuple
 
+from pyredis.resp.client import Client
 from pyredis.resp.commands.handlers import (
     _bgsave,
     _config_get,
@@ -22,7 +23,8 @@ from pyredis.resp.commands.handlers import (
     _psync,
 )
 
-Handler = Callable[[list[bytes], bytearray], None]
+# Takes the client that sent the request, like Redis's xxxCommand(client *c)
+Handler = Callable[[Client], None]
 
 
 class Command(NamedTuple):

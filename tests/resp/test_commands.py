@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import config, db, rdb
+from pyredis.resp.client import Client
 from pyredis.resp.commands import process_command
 from pyredis.resp.commands.handlers import _config_get
 from pyredis.resp.commands.table import COMMANDS
@@ -17,10 +19,23 @@ from pyredis.resp.protocol import try_parse
 from tests.helpers import ROOT
 
 
+def new_client(test: unittest.TestCase, *args: bytes) -> Client:
+    # A real Client, so a handler that sets a wrong attribute name fails here as it would in the
+    # server. Its socket is never connected; the handlers don't touch it
+    sock = socket.socket()
+    test.addCleanup(sock.close)
+    c = Client(sock)
+    c.argv = list(args)
+    return c
+
+
 def run(*args: bytes) -> bytes:
-    out = bytearray()
-    process_command(list(args), out)
-    return bytes(out)
+    # One request from a fresh client, as from one that sends one command and leaves
+    with socket.socket() as sock:
+        c = Client(sock)
+        c.argv = list(args)
+        process_command(c)
+    return bytes(c.reply)
 
 
 class TestPing(unittest.TestCase):
@@ -67,6 +82,23 @@ class TestDispatch(unittest.TestCase):
     def test_empty_command_gets_no_reply(self):
         # *0\r\n: Redis sends nothing back
         self.assertEqual(run(), b"")
+
+    def test_the_handler_gets_the_client_that_sent_the_request(self):
+        # Redis's handlers take client *c: REPLCONF and PSYNC record what they learn on it
+        seen = []
+        command = COMMANDS[b"ping"]._replace(handler=lambda c: seen.append((c, list(c.argv))))
+        c = new_client(self, b"PING")
+        with mock.patch.dict(COMMANDS, {b"ping": command}):
+            process_command(c)
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0][0], c)
+        self.assertEqual(seen[0][1], [b"PING"])
+
+    def test_the_reply_goes_to_the_clients_own_buffer(self):
+        c = new_client(self, b"ECHO", b"hi")
+        process_command(c)
+        self.assertEqual(bytes(c.reply), b"$2\r\nhi\r\n")
+        self.assertEqual(c.wbuf, b"")  # the read loop moves it to wbuf, not the command
 
     def test_each_command_writes_exactly_one_reply(self):
         for args in ([b"PING"], [b"ECHO", b"x"], [b"ECHO"], [b"FOO"]):
@@ -261,9 +293,9 @@ class TestConfigGet(unittest.TestCase):
         self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/tmp/redis-files", b"dbfilename": b"dump.rdb"}))
 
     def get(self, *names: bytes) -> bytes:
-        out = bytearray()
-        _config_get([b"CONFIG", b"GET", *names], out)
-        return bytes(out)
+        c = new_client(self, b"CONFIG", b"GET", *names)
+        _config_get(c)
+        return bytes(c.reply)
 
     def test_dir(self):
         self.assertEqual(self.get(b"dir"), b"*2\r\n$3\r\ndir\r\n$16\r\n/tmp/redis-files\r\n")
@@ -382,7 +414,7 @@ class TestTable(unittest.TestCase):
         # From COMMAND INFO on redis-server 8.4
         expected = {
             "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1, "info": -1, "replconf": -1,
-            "config": -2, "config|get": -3,
+            "psync": -3, "config": -2, "config|get": -3,
         }
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
 
@@ -707,6 +739,79 @@ class TestReplconf(unittest.TestCase):
 
     def test_the_command_name_ignores_case(self):
         self.assertEqual(run(b"replconf", b"capa", b"psync2"), b"+OK\r\n")
+
+
+# Recorded from redis-server 8.4 (a throwaway master): PSYNC <...> -> reply, where FULLRESYNC
+# carries the master's ID and offset. Not ported: a 4th word "failover", which Redis answers
+# with "-ERR PSYNC FAILOVER can't be sent to a master." (Pyredis ignores it like any extra word)
+FULLRESYNC = object()
+REDIS_PSYNC = {
+    (): b"-ERR wrong number of arguments for 'psync' command\r\n",
+    (b"?",): b"-ERR wrong number of arguments for 'psync' command\r\n",
+    (b"?", b"-1"): FULLRESYNC,
+    (b"?", b"0"): FULLRESYNC,
+    (b"?", b"99999"): FULLRESYNC,
+    (b"?", b"-1", b"extra"): FULLRESYNC,
+    (b"?", b"-1", b"a", b"b"): FULLRESYNC,
+    (b"0123456789012345678901234567890123456789", b"100"): FULLRESYNC,
+    (b"?", b"abc"): b"-ERR value is not an integer or out of range\r\n",
+    (b"?", b"+1"): b"-ERR value is not an integer or out of range\r\n",
+    (b"?", b""): b"-ERR value is not an integer or out of range\r\n",
+    (b"?", b"9223372036854775808"): b"-ERR value is not an integer or out of range\r\n",
+}
+
+
+class TestPsync(unittest.TestCase):
+    """Stage VM3: the master's side of PSYNC (Redis's syncCommand). The offset must be a strict
+    integer. Pyredis keeps no backlog, so it can't continue any replica's history: every PSYNC
+    gets +FULLRESYNC <its ID> <its offset>, a simple string."""
+
+    REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
+
+    def setUp(self):
+        self.enterContext(mock.patch("pyredis.resp.replication.g_master_replid", self.REPLID))
+        self.enterContext(mock.patch("pyredis.resp.replication.g_master_repl_offset", 0))
+        self.log = self.enterContext(mock.patch("builtins.print"))
+
+    def logged(self) -> list[str]:
+        return [c.args[0] for c in self.log.call_args_list]
+
+    def fullresync(self, offset: int = 0) -> bytes:
+        return b"+FULLRESYNC %s %d\r\n" % (self.REPLID.encode(), offset)
+
+    def test_matches_redis_for_every_recorded_command(self):
+        for args, expected in REDIS_PSYNC.items():
+            with self.subTest(args=args):
+                self.assertEqual(run(b"PSYNC", *args), self.fullresync() if expected is FULLRESYNC else expected)
+
+    def test_like_the_tester(self):
+        self.assertEqual(run(b"PSYNC", b"?", b"-1"), b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n")
+
+    def test_the_reply_shows_the_id_and_offset_at_that_moment(self):
+        # Read when PSYNC runs: a replica adopts its master's ID after startup
+        with mock.patch("pyredis.resp.replication.g_master_replid", "f" * 40), \
+             mock.patch("pyredis.resp.replication.g_master_repl_offset", 87):
+            self.assertEqual(run(b"PSYNC", b"?", b"-1"), b"+FULLRESYNC " + b"f" * 40 + b" 87\r\n")
+
+    def test_its_own_id_still_gets_a_full_resync(self):
+        # +CONTINUE would promise the missing bytes, and there's no backlog to send them from
+        for offset in (b"0", b"1", b"5000", b"-7"):
+            with self.subTest(offset=offset):
+                self.assertEqual(run(b"PSYNC", self.REPLID.encode(), offset), self.fullresync())
+
+    def test_an_id_that_is_not_utf8_is_compared_as_bytes(self):
+        self.assertEqual(run(b"PSYNC", b"\xff\xfe", b"-1"), self.fullresync())
+
+    def test_the_command_name_ignores_case(self):
+        self.assertEqual(run(b"psync", b"?", b"-1"), self.fullresync())
+
+    def test_logs_like_redis(self):
+        run(b"PSYNC", b"?", b"-1")
+        self.assertEqual(self.logged(), ["Replica asks for synchronization"])
+        self.log.reset_mock()
+        run(b"PSYNC", b"?", b"abc")
+        self.assertEqual(self.logged(), ["Replica asks for synchronization",
+                                         "Replica asks for synchronization but with a wrong offset"])
 
 
 class TestPackageLayout(unittest.TestCase):
