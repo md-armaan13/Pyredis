@@ -4,7 +4,12 @@ import socket
 from pyredis.resp.commands import process_command
 from pyredis.resp.db import db_next_deadline, process_key_deletion
 from pyredis.resp.protocol import ProtocolError, _encode_err, try_parse
-from pyredis.resp.rdb import rdb_check_child, rdb_child_running, rdb_cron, rdb_next_cron_ms
+from pyredis.resp.rdb import (
+    rdb_check_child,
+    rdb_child_running,
+    rdb_cron,
+    rdb_next_cron_ms,
+)
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
@@ -24,6 +29,9 @@ class Conn:
         self.rbuf = bytearray()
         self.wbuf = bytearray()
         self.wbuf_sent = 0
+        self.is_replica = False
+        self.listening_port: int | None = None
+        self.ack_offset = 0
 
 
 def next_timeout_ms() -> int:
@@ -34,7 +42,7 @@ def next_timeout_ms() -> int:
     if ttl_deadline is not None:
         timeout = max(0, ttl_deadline - now)
     if rdb_child_running():
-        if(timeout == -1):
+        if timeout == -1:
             timeout = CHILD_CHECK_INTERVAL_MS
         else:
             timeout = min(timeout, CHILD_CHECK_INTERVAL_MS)

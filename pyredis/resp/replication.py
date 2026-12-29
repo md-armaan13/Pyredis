@@ -13,6 +13,8 @@ g_master_replid: str = secrets.token_hex(20)
 g_master_repl_offset: int = 0
 g_master_sock: socket.socket | None = None
 
+g_replicas: list = []
+
 
 def replication_info() -> bytes:
     """INFO's replication section: a heading, then key:value lines, each ending in CRLF."""
@@ -139,3 +141,17 @@ def replication_connect(listening_port: int) -> socket.socket | None:
     except OSError as e:
         print(f"Unable to connect to MASTER: {e}")
         return None
+
+
+def replication_fullresync_reply() -> bytes:
+    """The text of the +FULLRESYNC reply: this server's replication ID and offset, read now."""
+    return f"FULLRESYNC {g_master_replid} {g_master_repl_offset}".encode()
+
+
+def replication_sync_reply() -> bytes:
+    """The text of the ++CONTINUE reply: this server's replication ID and offset, read now."""
+    return f"+CONTINUE {g_master_replid}".encode()
+
+
+def get_g_master_replid() -> str:
+    return g_master_replid

@@ -381,7 +381,7 @@ class TestTable(unittest.TestCase):
     def test_arities_match_redis(self):
         # From COMMAND INFO on redis-server 8.4
         expected = {
-            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1, "info": -1,
+            "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1, "info": -1, "replconf": -1,
             "config": -2, "config|get": -3,
         }
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
@@ -667,6 +667,46 @@ class TestInfo(unittest.TestCase):
         with mock.patch("pyredis.resp.replication.g_master_host", "localhost"), \
              mock.patch("pyredis.resp.replication.g_master_port", 6379):
             self.assertIn(b"role:slave\r\n", run(b"INFO", b"replication"))
+
+
+# Recorded from redis-server 8.4 (a throwaway master): REPLCONF <...> -> reply
+REDIS_REPLCONF = {
+    (b"listening-port", b"6380"): b"+OK\r\n",
+    (b"capa", b"psync2"): b"+OK\r\n",
+    (b"capa", b"eof", b"capa", b"psync2"): b"+OK\r\n",
+    (b"capa", b"unknown-thing"): b"+OK\r\n",
+    (b"LISTENING-PORT", b"6380"): b"+OK\r\n",
+    (): b"+OK\r\n",
+    (b"listening-port",): b"-ERR syntax error\r\n",
+    (b"listening-port", b"abc"): b"-ERR value is not an integer or out of range\r\n",
+    (b"listening-port", b"+06380"): b"-ERR value is not an integer or out of range\r\n",
+    (b"foo", b"bar"): b"-ERR Unrecognized REPLCONF option: foo\r\n",
+    (b"FOO", b"bar"): b"-ERR Unrecognized REPLCONF option: FOO\r\n",
+    (b"listening-port", b"6380", b"capa", b"psync2"): b"+OK\r\n",
+    (b"capa", b"psync2", b"listening-port", b"x"): b"-ERR value is not an integer or out of range\r\n",
+}
+
+
+class TestReplconf(unittest.TestCase):
+    """Stage FJ0: the master's side of REPLCONF (Redis's replconfCommand). Option-value pairs;
+    listening-port must be an integer (string2l, stricter than the config rule), capa takes
+    anything, other options are refused. Exactly one reply, whatever the number of pairs."""
+
+    def test_matches_redis_for_every_recorded_command(self):
+        for args, expected in REDIS_REPLCONF.items():
+            with self.subTest(args=args):
+                self.assertEqual(run(b"REPLCONF", *args), expected)
+
+    def test_one_reply_however_many_pairs(self):
+        # A real Redis replica sends "REPLCONF capa eof capa psync2": two pairs, one +OK
+        self.assertEqual(run(b"REPLCONF", b"capa", b"eof", b"capa", b"psync2", b"capa", b"x", b"listening-port", b"1"), b"+OK\r\n")
+
+    def test_the_first_bad_pair_answers_alone(self):
+        self.assertEqual(run(b"REPLCONF", b"capa", b"psync2", b"foo", b"bar", b"listening-port", b"x"),
+                         b"-ERR Unrecognized REPLCONF option: foo\r\n")
+
+    def test_the_command_name_ignores_case(self):
+        self.assertEqual(run(b"replconf", b"capa", b"psync2"), b"+OK\r\n")
 
 
 class TestPackageLayout(unittest.TestCase):

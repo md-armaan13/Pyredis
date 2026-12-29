@@ -18,6 +18,8 @@ from pyredis.resp.commands.handlers import (
     _ping,
     _save,
     _set,
+    _replconf,
+    _psync,
 )
 
 Handler = Callable[[list[bytes], bytearray], None]
@@ -40,6 +42,8 @@ COMMANDS: dict[bytes, Command] = {
     b"lastsave": Command("lastsave", _lastsave, 1),
     b"bgsave": Command("bgsave", _bgsave, -1),
     b"info": Command("info", _info, -1),
+    b"replconf": Command("replconf", _replconf, -1),
+    b"psync": Command("psync", _psync, -3),
     b"config": Command(
         "config",
         None,

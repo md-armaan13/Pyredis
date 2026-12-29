@@ -8,6 +8,7 @@ from pyredis.resp.commands.errors import (
     NOT_AN_INTEGER,
     SYNTAX_ERROR,
     invalid_expire_time,
+    unrecognized_replconf_option,
     wrong_arity,
 )
 from pyredis.resp.config import g_config
@@ -21,7 +22,12 @@ from pyredis.resp.rdb import (
     rdb_save,
     rdb_save_background,
 )
-from pyredis.resp.replication import replication_info
+from pyredis.resp.replication import (
+    get_g_master_replid,
+    replication_fullresync_reply,
+    replication_info,
+    replication_sync_reply,
+)
 from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import (
     INT64_MAX,
@@ -188,3 +194,43 @@ def _info(cmd: list[bytes], data: bytearray) -> None:
     wanted = {name.lower() for name in cmd[1:]}
     parts = [make() for name, make in INFO_SECTIONS if not wanted or name in wanted]
     _encode_bulk(data, b"\r\n".join(parts))
+
+
+def _replconf(cmd, data) -> None:
+    if len(cmd) % 2 == 0:
+        _encode_err(data, SYNTAX_ERROR)
+        return
+
+    for i in range(1, len(cmd), 2):
+        word, value = cmd[i], cmd[i + 1]
+        name = word.lower()
+        if name not in (b"capa", b"listening-port"):
+            _encode_err(data, unrecognized_replconf_option(word))
+            return
+        if name == b"listening-port":
+            value = _parse_int(value)
+            if value is None:
+                _encode_err(data, NOT_AN_INTEGER)
+                return
+
+        elif name == b"capa":
+            pass
+        else:
+            _encode_err(data, unrecognized_replconf_option(word))
+            return
+    _encode_simple(data, b"OK")
+
+
+def _psync(cmd: list[bytes], data: bytearray) -> None:
+
+    print("Replica asks for synchronization")
+    replid = cmd[1]
+    repl_offset = _parse_int(cmd[2])
+    if repl_offset is None:
+        _encode_err(data, NOT_AN_INTEGER)
+        return
+
+    if replid.decode() == get_g_master_replid():
+        _encode_simple(data, replication_sync_reply())
+    else:
+        _encode_simple(data, replication_fullresync_reply())

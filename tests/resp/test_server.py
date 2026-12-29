@@ -842,6 +842,34 @@ class TestReplicationStage5Ping(unittest.TestCase):
         self.assertIn(b"role:slave", read_resp(s))
 
 
+class TestReplicationStage8Replconf(RespServerTestCase):
+    """Replication, stage FJ0: Pyredis as the master. The tester plays a replica: PING, then
+    REPLCONF listening-port <PORT>, then REPLCONF capa psync2, expecting +PONG, +OK, +OK."""
+
+    def connect(self) -> socket.socket:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        return s
+
+    def test_like_the_tester(self):
+        s = self.connect()
+        s.sendall(resp_cmd(b"PING"))
+        self.assertEqual(recv_line(s), b"+PONG\r\n")
+        s.sendall(resp_cmd(b"REPLCONF", b"listening-port", str(self.port).encode()))
+        self.assertEqual(recv_line(s), b"+OK\r\n")
+        s.sendall(resp_cmd(b"REPLCONF", b"capa", b"psync2"))
+        self.assertEqual(recv_line(s), b"+OK\r\n")
+
+    def test_like_a_real_redis_replica(self):
+        # Redis sends both REPLCONFs at once, the second with two pairs (recorded earlier)
+        s = self.connect()
+        s.sendall(resp_cmd(b"REPLCONF", b"listening-port", b"6380") + resp_cmd(b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"))
+        self.assertEqual(recv_exact(s, 10), b"+OK\r\n+OK\r\n")
+        s.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            s.recv(10)  # nothing more: one reply per command
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

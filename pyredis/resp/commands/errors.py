@@ -8,6 +8,7 @@ SYNTAX_ERROR = "ERR syntax error"
 NOT_AN_INTEGER = "ERR value is not an integer or out of range"
 BGSAVE_IN_PROGRESS = "ERR Background save already in progress"
 
+
 def wrong_arity(name: str) -> str:
     # name is the command's name from the table, lowercase: "get", or "config|get" for a subcommand
     return f"ERR wrong number of arguments for '{name}' command"
@@ -33,3 +34,7 @@ def unknown_command(cmd: list[bytes]) -> str:
             f"'{arg.decode(errors='replace')}' " for arg in args[:3]
         )
     return error_string
+
+
+def unrecognized_replconf_option(option: bytes) -> str:
+    return f"ERR Unrecognized REPLCONF option: {option.decode(errors='replace')}"
