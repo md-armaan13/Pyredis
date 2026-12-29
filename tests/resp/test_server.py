@@ -760,6 +760,31 @@ class TestReplicationStage3Replicaof(unittest.TestCase):
                 self.assertIn(message, err)
 
 
+class TestReplicationStage4IdAndOffset(RespServerTestCase):
+    """Replication, stage XC1: INFO replication has role:master, a 40-character alphanumeric
+    master_replid and master_repl_offset:0. A restarted server has a different ID."""
+
+    def info(self) -> dict[bytes, bytes]:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"INFO", b"replication"))
+        return dict(l.split(b":", 1) for l in read_resp(s).split(b"\r\n")[1:] if b":" in l)
+
+    def test_like_the_tester(self):
+        fields = self.info()
+        self.assertEqual(fields[b"role"], b"master")
+        self.assertEqual(len(fields[b"master_replid"]), 40)
+        self.assertTrue(fields[b"master_replid"].isalnum())
+        self.assertEqual(fields[b"master_repl_offset"], b"0")
+
+    def test_the_id_stays_the_same_while_running_and_changes_on_restart(self):
+        first = self.info()[b"master_replid"]
+        self.assertEqual(self.info()[b"master_replid"], first)
+        self.stop_server()
+        self.setUp()
+        self.assertNotEqual(self.info()[b"master_replid"], first)
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

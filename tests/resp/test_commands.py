@@ -629,7 +629,13 @@ class TestInfo(unittest.TestCase):
     """INFO [section ...]: one bulk string. Replies recorded from redis-server 8.4, as far as
     Pyredis has sections (only replication, with only role, for stage YE5)."""
 
-    REPLICATION = b"$28\r\n# Replication\r\nrole:master\r\n\r\n"
+    REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
+    _BODY = b"# Replication\r\nrole:master\r\nmaster_replid:" + REPLID.encode() + b"\r\nmaster_repl_offset:0\r\n"
+    REPLICATION = b"$%d\r\n%s\r\n" % (len(_BODY), _BODY)
+
+    def setUp(self):
+        # The ID is random on every start; a fixed one makes the replies comparable byte for byte
+        self.enterContext(mock.patch("pyredis.resp.replication.g_master_replid", self.REPLID))
 
     def test_replication(self):
         self.assertEqual(run(b"INFO", b"replication"), self.REPLICATION)
