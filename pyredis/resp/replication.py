@@ -29,4 +29,16 @@ def parse_replicaof(text: str) -> tuple[str, int] | None:
             raise ValueError("Invalid master port")
         return host, port
     except ValueError:
-        raise ValueError("invalid master port")
+        raise ValueError("Invalid master port")
+
+
+def replication_set_master(replicaof: str | None) -> None:
+    """Set the master's host and port, or clear them if replicaof is None."""
+    global g_master_host, g_master_port
+
+    master_data = parse_replicaof(replicaof) if replicaof is not None else None
+    if master_data is None:
+        g_master_host = None
+        g_master_port = None
+    else:
+        g_master_host, g_master_port = master_data

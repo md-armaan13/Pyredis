@@ -6,6 +6,7 @@ import traceback
 from pyredis.resp.event_loop import run_event_loop
 from pyredis.resp.config import g_config
 from pyredis.resp.rdb import RDBError, rdb_load, rdb_path, rdb_set_save_params
+from pyredis.resp.replication import replication_set_master
 
 
 def run_server(
@@ -14,6 +15,7 @@ def run_server(
     save: str | None = None,
     host: str = "127.0.0.1",
     port: int = 6379,
+    replicaof: str | None = None,
 ):
 
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -36,7 +38,12 @@ def run_server(
             # Like Redis: a bad setting stops the server before it serves anyone
             print(f"Fatal config error: save {save!r}: {e}", file=sys.stderr)
             raise SystemExit(1) from e
-
+    if replicaof is not None:
+        try:
+            replication_set_master(replicaof)
+        except ValueError as e:
+            print(f"Fatal config error: replicaof {replicaof!r}: {e}", file=sys.stderr)
+            raise SystemExit(1) from e
     # Like Redis, refuse to start on a file that can't be loaded rather than serve part of it
     try:
         loaded = rdb_load(rdb_path())

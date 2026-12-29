@@ -19,6 +19,9 @@ def main() -> None:
         help='save points: "seconds changes ..." (default "3600 1 300 100 60 10000"; "" turns '
         "them off). Several --save flags add up, as in Redis",
     )
+    parser.add_argument(
+        "--replicaof", nargs="+", help='"host port" of the master to copy, or "no one"'
+    )
 
     args = parser.parse_args()
 
@@ -34,7 +37,14 @@ def main() -> None:
             run_server(port=args.port)  # the book's server keeps nothing on disk
         else:
             save = None if args.save is None else " ".join(args.save)
-            run_server(port=args.port, dir=args.dir, dbfilename=args.dbfilename, save=save)
+            replicaof = None if args.replicaof is None else " ".join(args.replicaof)
+            run_server(
+                port=args.port,
+                dir=args.dir,
+                dbfilename=args.dbfilename,
+                save=save,
+                replicaof=replicaof,
+            )
     except KeyboardInterrupt:
         print("Server shutting down...")
 

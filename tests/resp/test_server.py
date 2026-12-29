@@ -721,6 +721,45 @@ class TestReplicationStage2Info(RespServerTestCase):
         self.assertIn(b"role:master", lines)
 
 
+class TestReplicationStage3Replicaof(unittest.TestCase):
+    """Replication, stage HC6: started with --replicaof, INFO replication says role:slave.
+    Nothing connects to the master yet, so the master's port needn't exist."""
+
+    def start(self, *flags: str):
+        port = free_port()
+        proc = launch("--port", str(port), "--dir", tempfile.mkdtemp(), *flags)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        return proc, port
+
+    def info_replication(self, *flags: str) -> list[bytes]:
+        proc, port = self.start(*flags)
+        wait_for_port(proc, port)
+        s = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"INFO", b"replication"))
+        return read_resp(s).split(b"\r\n")[1:]
+
+    def test_like_the_tester(self):
+        self.assertIn(b"role:slave", self.info_replication("--replicaof", f"localhost {free_port()}"))
+
+    def test_two_words(self):
+        self.assertIn(b"role:slave", self.info_replication("--replicaof", "localhost", str(free_port())))
+
+    def test_without_the_flag_still_a_master(self):
+        self.assertIn(b"role:master", self.info_replication())
+
+    def test_no_one_is_a_master(self):
+        self.assertIn(b"role:master", self.info_replication("--replicaof", "no one"))
+
+    def test_a_bad_value_stops_the_server_like_redis(self):
+        for value, message in [("localhost abc", "Invalid master port"), ("localhost", "wrong number of arguments")]:
+            with self.subTest(value=value):
+                proc, _ = self.start("--replicaof", value)
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(message, err)
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

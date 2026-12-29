@@ -46,6 +46,23 @@ class TestLauncherFlags(unittest.TestCase):
     def test_save_not_given_keeps_the_default(self):
         self.assertIsNone(self.run_main()["save"])
 
+    def test_replicaof_as_one_word_like_the_tester(self):
+        self.assertEqual(self.run_main("--replicaof", "localhost 6379")["replicaof"], "localhost 6379")
+
+    def test_replicaof_as_two_words_like_redis(self):
+        # Redis accepts both; nargs="+" collects the words, joined back into one value
+        self.assertEqual(self.run_main("--replicaof", "localhost", "6379")["replicaof"], "localhost 6379")
+
+    def test_replicaof_not_given(self):
+        self.assertIsNone(self.run_main()["replicaof"])
+
+    def test_the_binary_server_gets_no_replicaof(self):
+        with mock.patch.object(sys, "argv", ["pyredis", "--protocol", "binary", "--port", "6380", "--replicaof", "localhost 6379"]), \
+             mock.patch("pyredis.binary.server.run_server") as fake, \
+             mock.patch("builtins.print"):
+            launcher.main()
+        self.assertEqual(fake.call_args.kwargs, {"port": 6380})
+
     def test_the_binary_server_gets_only_the_port(self):
         # It keeps nothing on disk: dir, dbfilename and save would be a TypeError there
         with mock.patch.object(sys, "argv", ["pyredis", "--protocol", "binary", "--port", "6380", "--save", "60 1"]), \
