@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import db, networking, rdb
-from pyredis.resp.client import Client
+from pyredis.resp.client import STATE_WRITE, Client
 from pyredis.resp.commands.table import COMMANDS
 from pyredis.resp.networking import (
     CHILD_CHECK_INTERVAL_MS,
@@ -171,12 +171,36 @@ class TestProcessTimers(FakeClockTestCase):
         self.assertEqual(check.call_count, 2)
 
     def test_checks_the_save_points_after_the_child(self):
-        # A save that just finished must be noticed before deciding whether to start another
+        # A save that just finished must be noticed before deciding whether to start another;
+        # replicas waiting for a file come before the save points, which would take the slot
         calls = []
         with mock.patch("pyredis.resp.networking.rdb_check_child", side_effect=lambda: calls.append("check")), \
+             mock.patch("pyredis.resp.networking.replication_start_pending_fork", side_effect=lambda: calls.append("replicas")), \
              mock.patch("pyredis.resp.networking.rdb_cron", side_effect=lambda: calls.append("cron")):
             process_timers(select.poll(), {})
-        self.assertEqual(calls, ["check", "cron"])
+        self.assertEqual(calls, ["check", "replicas", "cron"])
+
+    def test_a_finished_save_arms_the_replicas_that_got_a_header(self):
+        # The header was put in wbuf outside the client's own IO: the timer must switch it to
+        # writing, or poll would never report it writable and the header would stay put
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        replica = Client(server)
+        replica.wbuf += b"$56\r\n"
+        poller = select.poll()
+        poller.register(replica.fd, select.POLLIN)
+        with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=True), \
+             mock.patch("pyredis.resp.networking.replication_bgsave_done", return_value=[replica]):
+            process_timers(poller, {replica.fd: replica})
+        self.assertEqual(replica.state, STATE_WRITE)
+        self.assertIn((replica.fd, select.POLLOUT), poller.poll(100))
+
+    def test_no_finished_save_means_no_replica_is_touched(self):
+        with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=False), \
+             mock.patch("pyredis.resp.networking.replication_bgsave_done") as done:
+            process_timers(select.poll(), {})
+        done.assert_not_called()
 
     def test_never_closes_an_idle_connection(self):
         # Redis ships with timeout 0: quiet clients (BLPOP, SUBSCRIBE, replicas) must stay

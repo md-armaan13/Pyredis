@@ -2,8 +2,8 @@
 master's answers. The state it works on is in server_state (state.py)."""
 
 import socket
-
-from pyredis.resp.client import REPL_WAIT_BGSAVE_END, REPL_WAIT_BGSAVE_START
+import os
+from pyredis.resp.client import REPL_SEND_BULK, REPL_WAIT_BGSAVE_END, REPL_WAIT_BGSAVE_START, Client
 from pyredis.resp.config import config_int
 from pyredis.resp.protocol import _encode_array, _encode_bulk
 from pyredis.resp.rdb import RDBError, rdb_child_running, rdb_path, rdb_save_background
@@ -190,3 +190,27 @@ def replication_start_pending_fork() -> None:
 
     for conn in replicas:
         conn.repl_state = REPL_WAIT_BGSAVE_END
+
+def replication_bgsave_done() -> list[Client]:
+
+    if not server_state.lastbgsave_ok:
+        return []
+
+    replicas = [
+        conn
+        for conn in server_state.replicas
+        if conn.repl_state == REPL_WAIT_BGSAVE_END
+    ]
+
+    for conn in replicas:
+        try:
+            f = open(rdb_path(), "rb")
+            file_size = os.fstat(f.fileno()).st_size
+            conn.wbuf += b"$%d\r\n" % file_size
+            conn.repl_file = f
+            conn.repl_state = REPL_SEND_BULK
+        except OSError as e:
+            f.close()
+            print(f"Unable to open RDB file: {e}")
+
+    return replicas

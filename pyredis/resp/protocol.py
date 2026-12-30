@@ -16,12 +16,6 @@ def _encode_bulk(data: bytearray, b: bytes) -> None:
     """Append a RESP bulk string: $<len>\r\n<b>\r\n."""
     data.extend(b"$" + str(len(b)).encode() + b"\r\n" + b + b"\r\n")
 
-
-def _encode_rdb(data: bytearray, b: bytes) -> None:
-    """Append a RESP RDB string: $<len>\r\n<b>."""
-    data.extend(b"$" + str(len(b)).encode() + b"\r\n" + b)
-
-
 def _encode_err(data: bytearray, msg: str) -> None:
     """Append a RESP error: -<msg>\r\n, with any \r or \n in msg turned into spaces."""
     data.extend(b"-" + msg.replace("\r", " ").replace("\n", " ").encode() + b"\r\n")

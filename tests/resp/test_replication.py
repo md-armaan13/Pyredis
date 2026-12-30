@@ -1,18 +1,29 @@
 """Unit tests for pyredis/resp/replication.py: replication state (CodeCrafters replication stages)."""
 
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
 from pyredis.resp import replication
+from pyredis.resp.client import (
+    REPL_ONLINE,
+    REPL_SEND_BULK,
+    REPL_WAIT_BGSAVE_END,
+    REPL_WAIT_BGSAVE_START,
+    Client,
+)
+from pyredis.resp.rdb import RDBError
 from pyredis.resp.protocol import try_parse
 from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port
+from tests.resp.helpers import fresh_server_state
 
 
 REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"  # the example in the CodeCrafters stage
@@ -203,6 +214,180 @@ class TestPsyncReplies(unittest.TestCase):
 
     def test_an_id_that_is_not_utf8_is_not_a_crash(self):
         self.assertFalse(replication.replication_try_partial(b"\xff\xfe", 1))
+
+
+class TestReplicaStates(unittest.TestCase):
+    """Redis's c->replstate (server.h). None is an ordinary client, so no state may be falsy."""
+
+    def test_distinct_and_never_zero(self):
+        states = [REPL_WAIT_BGSAVE_START, REPL_WAIT_BGSAVE_END, REPL_SEND_BULK, REPL_ONLINE]
+        self.assertEqual(len(set(states)), 4)
+        self.assertTrue(all(states))
+
+
+class TestStartPendingFork(unittest.TestCase):
+    """Disk mode, lesson 1: on every pass the timer starts one BGSAVE for all the replicas
+    waiting for a file (Redis's replicationStartPendingFork), and only when no child runs."""
+
+    def setUp(self):
+        fresh_server_state(self, dir=b"/data", dbfilename=b"dump.rdb")
+        self.fork = self.enterContext(mock.patch.object(replication, "rdb_save_background", return_value=4242))
+        self.log = self.enterContext(mock.patch("builtins.print"))
+
+    def replica(self, state: int | None = REPL_WAIT_BGSAVE_START) -> Client:
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        c = Client(sock)
+        c.repl_state = state
+        server_state.replicas.append(c)
+        return c
+
+    def test_nothing_waiting_means_no_fork_and_no_log(self):
+        self.replica(REPL_ONLINE)
+        replication.replication_start_pending_fork()
+        self.fork.assert_not_called()
+        self.log.assert_not_called()
+
+    def test_a_waiting_replica_gets_a_fork_to_the_rdb_file(self):
+        r = self.replica()
+        replication.replication_start_pending_fork()
+        self.fork.assert_called_once_with(b"/data/dump.rdb")
+        self.assertEqual(r.repl_state, REPL_WAIT_BGSAVE_END)
+        self.log.assert_any_call("Starting BGSAVE for SYNC with target: disk")
+
+    def test_replicas_waiting_together_share_one_fork(self):
+        a, b = self.replica(), self.replica()
+        replication.replication_start_pending_fork()
+        self.fork.assert_called_once()
+        self.assertEqual((a.repl_state, b.repl_state), (REPL_WAIT_BGSAVE_END, REPL_WAIT_BGSAVE_END))
+
+    def test_while_a_child_runs_it_waits_silently(self):
+        # Every 100 ms while a child runs: no fork attempt, no log line
+        server_state.child_pid = 999
+        r = self.replica()
+        for _ in range(3):
+            replication.replication_start_pending_fork()
+        self.fork.assert_not_called()
+        self.log.assert_not_called()
+        self.assertEqual(r.repl_state, REPL_WAIT_BGSAVE_START)
+
+    def test_once_the_child_is_gone_it_forks(self):
+        server_state.child_pid = 999
+        r = self.replica()
+        replication.replication_start_pending_fork()
+        server_state.child_pid = None
+        replication.replication_start_pending_fork()
+        self.fork.assert_called_once()
+        self.assertEqual(r.repl_state, REPL_WAIT_BGSAVE_END)
+
+    def test_only_replicas_still_waiting_to_start(self):
+        # One already has a child writing its file, one is online: neither gets a new fork
+        self.replica(REPL_WAIT_BGSAVE_END)
+        self.replica(REPL_ONLINE)
+        replication.replication_start_pending_fork()
+        self.fork.assert_not_called()
+
+    def test_a_failed_fork_leaves_them_waiting(self):
+        # For now; disk mode's lesson 4 decides what a failure does to them
+        self.fork.side_effect = RDBError("can't save in background: fork: Resource temporarily unavailable")
+        r = self.replica()
+        replication.replication_start_pending_fork()
+        self.assertEqual(r.repl_state, REPL_WAIT_BGSAVE_START)
+
+
+class TestBgsaveDone(unittest.TestCase):
+    """Disk mode, lesson 2: when the child has written the file, each replica waiting for it
+    gets the header $<size>\r\n in its wbuf and its own open copy of the file, and moves to
+    REPL_SEND_BULK (Redis's updateSlavesWaitingBgsave). The returned clients have output."""
+
+    CONTENT = b"REDIS0012" + bytes(range(256)) * 2  # 521 bytes, any byte value
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "dump.rdb")
+        with open(self.path, "wb") as f:
+            f.write(self.CONTENT)
+        fresh_server_state(self, dir=os.fsencode(self.dir), dbfilename=b"dump.rdb", lastbgsave_ok=True)
+        self.log = self.enterContext(mock.patch("builtins.print"))
+
+    def replica(self, state: int | None = REPL_WAIT_BGSAVE_END) -> Client:
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        c = Client(sock)
+        c.repl_state = state
+        server_state.replicas.append(c)
+        self.addCleanup(lambda: c.repl_file is not None and c.repl_file.close())
+        return c
+
+    def test_a_waiting_replica_gets_the_header_and_the_open_file(self):
+        r = self.replica()
+        self.assertEqual(replication.replication_bgsave_done(), [r])
+        self.assertEqual(r.wbuf, b"$%d\r\n" % len(self.CONTENT))
+        self.assertEqual(r.repl_state, REPL_SEND_BULK)
+        self.assertFalse(r.repl_file.closed, "lesson 3 reads from it")
+        self.assertEqual(r.repl_file.read(), self.CONTENT)
+
+    def test_the_header_follows_what_is_already_in_wbuf(self):
+        r = self.replica()
+        r.wbuf += b"+FULLRESYNC x 0\r\n"
+        replication.replication_bgsave_done()
+        self.assertEqual(r.wbuf, b"+FULLRESYNC x 0\r\n$521\r\n")
+
+    def test_each_replica_reads_its_own_copy(self):
+        a, b = self.replica(), self.replica()
+        replication.replication_bgsave_done()
+        self.assertIsNot(a.repl_file, b.repl_file)
+        a.repl_file.read(100)
+        self.assertEqual(b.repl_file.read(9), b"REDIS0012", "one replica's reading moved the other's position")
+
+    def test_a_new_save_renamed_over_the_file_does_not_change_what_is_sent(self):
+        # The next BGSAVE renames a fresh dump.rdb into place; an open file keeps the old one
+        r = self.replica()
+        replication.replication_bgsave_done()
+        newer = os.path.join(self.dir, "temp-1.rdb")
+        with open(newer, "wb") as f:
+            f.write(b"REDIS0012 a newer save")
+        os.replace(newer, self.path)
+        self.assertEqual(r.repl_file.read(), self.CONTENT)
+
+    def test_a_failed_save_gives_nobody_a_file(self):
+        server_state.lastbgsave_ok = False
+        r = self.replica()
+        self.assertEqual(replication.replication_bgsave_done(), [])
+        self.assertEqual((r.repl_state, bytes(r.wbuf), r.repl_file), (REPL_WAIT_BGSAVE_END, b"", None))
+
+    def test_replicas_in_other_states_are_left_alone(self):
+        waiting_to_start, online = self.replica(REPL_WAIT_BGSAVE_START), self.replica(REPL_ONLINE)
+        self.assertEqual(replication.replication_bgsave_done(), [])
+        for r in (waiting_to_start, online):
+            self.assertEqual((bytes(r.wbuf), r.repl_file), (b"", None))
+
+    def test_a_file_that_cannot_be_opened_is_logged_not_raised(self):
+        # This runs inside the event loop: an exception would stop the whole server
+        os.remove(self.path)
+        r = self.replica()
+        replication.replication_bgsave_done()
+        self.assertEqual((r.repl_state, bytes(r.wbuf)), (REPL_WAIT_BGSAVE_END, b""))
+        self.assertTrue(self.log.called)
+
+    def test_one_failure_does_not_strand_the_others(self):
+        # Only the replicas that got their header are returned, so only they are armed
+        failing, fine = self.replica(), self.replica()
+        real_open = open
+        opens = iter([OSError(24, "Too many open files"), None])
+
+        def flaky_open(*args, **kwargs):
+            error = next(opens)
+            if error is not None:
+                raise error
+            return real_open(*args, **kwargs)
+
+        with mock.patch("builtins.open", flaky_open):
+            done = replication.replication_bgsave_done()
+        self.assertEqual(fine.wbuf, b"$521\r\n")
+        self.assertEqual(failing.wbuf, b"")
+        self.assertEqual(done, [fine])
 
 
 class FakeMaster:

@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import db, rdb
-from pyredis.resp.client import Client
+from pyredis.resp.client import REPL_WAIT_BGSAVE_START, Client
 from pyredis.resp.commands import handlers, process_command
 from pyredis.resp.commands.errors import NOT_AN_INTEGER, CommandError, int_arg
 from pyredis.resp.commands.handlers import _config_get
@@ -838,28 +838,24 @@ REDIS_PSYNC = {
 
 
 class TestPsync(unittest.TestCase):
-    """Stages VM3 and CF8: the master's side of PSYNC (Redis's syncCommand). The offset must be
-    a strict integer. Pyredis keeps no backlog, so it can't continue any replica's history:
-    every PSYNC gets +FULLRESYNC <its ID> <its offset>, a simple string, then the RDB file.
-    The file is a fixed stand-in here; TestPsyncRdbFile checks the real one."""
+    """Stage VM3: the master's side of PSYNC (Redis's syncCommand). The offset must be a strict
+    integer. Pyredis keeps no backlog, so it can't continue any replica's history: every PSYNC
+    gets +FULLRESYNC <its ID> <its offset>, a simple string. The RDB file is not part of this
+    reply: it follows from the loop once a BGSAVE has written it (disk mode, stage CF8)."""
 
     REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
-    FILE = b"REDIS0012 stand-in for the file"
 
     def setUp(self):
         # A fresh server_state: a PSYNC makes its client a replica in server_state.replicas,
         # and one left there would make a later test's timer fork a real save
         fresh_server_state(self, master_replid=self.REPLID, master_repl_offset=0)
-        self.enterContext(mock.patch("pyredis.resp.commands.handlers.rdb_dump", return_value=self.FILE))
         self.log = self.enterContext(mock.patch("builtins.print"))
 
     def logged(self) -> list[str]:
         return [c.args[0] for c in self.log.call_args_list]
 
     def fullresync(self, offset: int = 0, replid: bytes | None = None) -> bytes:
-        # The line, then $<len>\r\n and the file, with no \r\n after it
-        line = b"+FULLRESYNC %s %d\r\n" % (replid or self.REPLID.encode(), offset)
-        return line + b"$%d\r\n" % len(self.FILE) + self.FILE
+        return b"+FULLRESYNC %s %d\r\n" % (replid or self.REPLID.encode(), offset)
 
     def test_matches_redis_for_every_recorded_command(self):
         for args, expected in REDIS_PSYNC.items():
@@ -867,8 +863,7 @@ class TestPsync(unittest.TestCase):
                 self.assertEqual(run(b"PSYNC", *args), self.fullresync() if expected is FULLRESYNC else expected)
 
     def test_like_the_tester(self):
-        self.assertEqual(run(b"PSYNC", b"?", b"-1"),
-                         b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n$31\r\nREDIS0012 stand-in for the file")
+        self.assertEqual(run(b"PSYNC", b"?", b"-1"), b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n")
 
     def test_the_reply_shows_the_id_and_offset_at_that_moment(self):
         # Read when PSYNC runs: a replica adopts its master's ID after startup
@@ -888,8 +883,38 @@ class TestPsync(unittest.TestCase):
     def test_the_command_name_ignores_case(self):
         self.assertEqual(run(b"psync", b"?", b"-1"), self.fullresync())
 
-    def test_a_refused_psync_sends_no_file(self):
-        self.assertEqual(run(b"PSYNC", b"?", b"abc"), b"-ERR value is not an integer or out of range\r\n")
+    def psync(self, *args: bytes) -> tuple[Client, bytes]:
+        c = new_client(self, b"PSYNC", *args)
+        process_command(c)
+        return c, bytes(c.reply)
+
+    def test_a_full_resync_makes_the_client_a_replica_waiting_for_a_file(self):
+        # Disk mode, lesson 1: no fork here; the loop's timer starts one for every waiting replica
+        c, reply = self.psync(b"?", b"-1")
+        self.assertEqual(reply, self.fullresync())
+        self.assertEqual(c.repl_state, REPL_WAIT_BGSAVE_START)
+        self.assertEqual(server_state.replicas, [c])
+
+    def test_an_ordinary_client_is_not_a_replica(self):
+        self.assertIsNone(new_client(self).repl_state)
+
+    def test_a_refused_psync_leaves_an_ordinary_client(self):
+        c, reply = self.psync(b"?", b"abc")
+        self.assertEqual(reply, b"-ERR value is not an integer or out of range\r\n")
+        self.assertIsNone(c.repl_state)
+        self.assertEqual(server_state.replicas, [])
+
+    def test_psync_from_a_replica_is_ignored(self):
+        # syncCommand's first rule: no second reply and no second entry in the list
+        c, _ = self.psync(b"?", b"-1")
+        c.reply.clear()
+        process_command(c)
+        self.assertEqual((bytes(c.reply), server_state.replicas), (b"", [c]))
+
+    def test_each_replica_is_listed_once(self):
+        a, _ = self.psync(b"?", b"-1")
+        b, _ = self.psync(b"?", b"-1")
+        self.assertEqual(server_state.replicas, [a, b])
 
     def test_logs_like_redis(self):
         run(b"PSYNC", b"?", b"-1")
@@ -898,51 +923,6 @@ class TestPsync(unittest.TestCase):
         run(b"PSYNC", b"?", b"abc")
         self.assertEqual(self.logged(), ["Replica asks for synchronization",
                                          "Replica asks for synchronization but with a wrong offset"])
-
-
-class TestPsyncRdbFile(unittest.TestCase):
-    """Stage CF8: after +FULLRESYNC, the keyspace as an RDB file (rdb_dump), framed as
-    $<len>\r\n<file> with no \r\n after it: a file transfer, not a bulk string."""
-
-    def setUp(self):
-        db.g_map.clear()
-        db.g_heap.clear()
-        self.addCleanup(db.g_map.clear)
-        self.addCleanup(db.g_heap.clear)
-        fresh_server_state(self)  # no replica left behind for a later test's timer
-        self.enterContext(mock.patch("builtins.print"))
-
-    def split(self, reply: bytes) -> tuple[bytes, bytes, bytes]:
-        # The +FULLRESYNC line, the file, and whatever follows the file
-        line, rest = reply.split(b"\r\n", 1)
-        self.assertTrue(rest.startswith(b"$"), rest[:20])
-        header, rest = rest.split(b"\r\n", 1)
-        n = int(header[1:])
-        return line, rest[:n], rest[n:]
-
-    def test_the_line_then_the_file_then_nothing(self):
-        line, file, after = self.split(run(b"PSYNC", b"?", b"-1"))
-        self.assertTrue(line.startswith(b"+FULLRESYNC "))
-        self.assertTrue(file.startswith(b"REDIS0012"))
-        self.assertEqual(after, b"", "anything after the file is read as stream bytes")
-
-    def test_an_empty_keyspace_is_an_empty_but_valid_file(self):
-        _, file, _ = self.split(run(b"PSYNC", b"?", b"-1"))
-        self.assertEqual(rdb.rdb_parse(file), [])
-
-    def test_the_file_holds_the_keys_at_that_moment(self):
-        run(b"SET", b"fruit", b"apple")
-        run(b"SET", b"colour", b"red", b"PX", b"60000")
-        _, file, _ = self.split(run(b"PSYNC", b"?", b"-1"))
-        entries = {e.key: e for e in rdb.rdb_parse(file)}
-        self.assertEqual(set(entries), {b"fruit", b"colour"})
-        self.assertEqual(entries[b"fruit"].value, b"apple")
-        self.assertIsNotNone(entries[b"colour"].expire_ms)
-
-    def test_the_length_counts_the_file_bytes_exactly(self):
-        run(b"SET", b"k", b"v" * 1000)
-        _, file, after = self.split(run(b"PSYNC", b"?", b"-1"))
-        self.assertEqual((rdb.rdb_parse(file)[0].value, after), (b"v" * 1000, b""))
 
 
 class TestPackageLayout(unittest.TestCase):

@@ -11,7 +11,10 @@ from pyredis.resp.rdb import (
     rdb_cron,
     rdb_next_cron_ms,
 )
-from pyredis.resp.replication import replication_start_pending_fork
+from pyredis.resp.replication import (
+    replication_bgsave_done,
+    replication_start_pending_fork,
+)
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
@@ -191,7 +194,10 @@ def process_and_flush(conn: Client):
 def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
     now = now_ms()
     process_key_deletion(now)
-    rdb_check_child()
+    if rdb_check_child():
+        for conn in replication_bgsave_done():
+            conn.state = STATE_WRITE
+            poller.modify(conn.fd, select.POLLOUT)
     replication_start_pending_fork()
     rdb_cron()  # after the check: a save that just finished frees the way for the next
 
