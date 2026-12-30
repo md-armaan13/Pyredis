@@ -10,6 +10,7 @@ from pyredis.resp.protocol import (
     _encode_err,
     _encode_int,
     _encode_null,
+    _encode_rdb,
     _encode_simple,
 )
 
@@ -56,3 +57,7 @@ class Client:
     def add_reply_array_len(self, n: int) -> None:
         """*<n>: the header of an array whose n items follow (addReplyArrayLen)."""
         _encode_array(self.reply, n)
+
+    def add_reply_rdb(self, b: bytes) -> None:
+        """$<len> and the bytes: for RDB files (addReplyBulk)."""
+        _encode_rdb(self.reply, b)

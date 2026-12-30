@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 
-from pyredis.resp.rdb import crc64
+from pyredis.resp.rdb import crc64, rdb_parse
 from tests.helpers import free_port, launch, recv_exact, wait_for_port
 
 PING = b"*1\r\n$4\r\nPING\r\n"
@@ -908,6 +908,63 @@ class TestReplicationStage9Psync(RespServerTestCase):
         lines = read_resp(s).split(b"\r\n")
         self.assertIn(b"role:slave", lines)
         self.assertIn(b"master_replid:" + self.master_replid(), lines)
+
+
+class TestReplicationStage10RdbFile(unittest.TestCase):
+    """Replication, stage CF8: after +FULLRESYNC the master sends its data as an RDB file,
+    $<len>\r\n<file>, with no \r\n after it. The tester parses the file, then fails on any
+    extra byte. Its own --dir, so the database is empty (the repo root has a dump.rdb)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.port = free_port()
+        proc = launch("--port", str(self.port), "--dir", self.dir)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        wait_for_port(proc, self.port)
+
+    def handshake(self) -> tuple[socket.socket, bytes]:
+        # The tester's steps; returns the connection and the RDB file
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        for command, reply in [((b"PING",), b"+PONG\r\n"),
+                               ((b"REPLCONF", b"listening-port", str(self.port).encode()), b"+OK\r\n"),
+                               ((b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"), b"+OK\r\n")]:
+            s.sendall(resp_cmd(*command))
+            self.assertEqual(recv_line(s), reply)
+        s.sendall(resp_cmd(b"PSYNC", b"?", b"-1"))
+        self.assertRegex(recv_line(s), rb"^\+FULLRESYNC [A-Za-z0-9]{40} 0\r\n$")
+        header = recv_line(s)
+        self.assertRegex(header, rb"^\$[0-9]+\r\n$")
+        n = int(header[1:-2])
+        file = recv_exact(s, n)
+        self.assertEqual(len(file), n)
+        return s, file
+
+    def test_like_the_tester(self):
+        s, file = self.handshake()
+        self.assertTrue(file.startswith(b"REDIS0012"))  # the tester's parser takes versions up to 12
+        self.assertEqual(rdb_parse(file), [])  # valid, and empty
+        s.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            s.recv(10)  # no \r\n after the file, nor anything else; the connection stays open
+
+    def test_the_file_holds_the_masters_keys(self):
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(c.close)
+        c.sendall(resp_cmd(b"SET", b"fruit", b"apple"))
+        self.assertEqual(recv_line(c), b"+OK\r\n")
+        _, file = self.handshake()
+        self.assertEqual([(e.key, e.value) for e in rdb_parse(file)], [(b"fruit", b"apple")])
+
+    @unittest.skipUnless(shutil.which("redis-check-rdb"), "needs redis-check-rdb (Redis's own file checker)")
+    def test_redis_checks_the_file_as_valid(self):
+        _, file = self.handshake()
+        path = os.path.join(self.dir, "received.rdb")
+        with open(path, "wb") as f:
+            f.write(file)
+        r = subprocess.run(["redis-check-rdb", path], capture_output=True, text=True, timeout=10)
+        self.assertIn("RDB looks OK", r.stdout + r.stderr)
 
 
 class TestNoIdleTimeout(RespServerTestCase):

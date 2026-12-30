@@ -21,6 +21,7 @@ from pyredis.resp.db import db_get, db_keys, db_set
 from pyredis.resp.rdb import (
     RDBError,
     rdb_child_running,
+    rdb_dump,
     rdb_path,
     rdb_save,
     rdb_save_background,
@@ -215,3 +216,5 @@ def _psync(c: Client) -> None:
         # Later: the backlog's bytes from repl_offset on follow here
     else:
         c.add_reply_simple(replication_fullresync_reply())
+        dump_data = rdb_dump()
+        c.add_reply_rdb(dump_data)

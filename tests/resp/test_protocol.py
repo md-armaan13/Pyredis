@@ -12,6 +12,7 @@ from pyredis.resp.protocol import (
     _encode_err,
     _encode_int,
     _encode_null,
+    _encode_rdb,
     _encode_simple,
     _parse_int,
     _read_bulk,
@@ -404,6 +405,27 @@ class TestEncoders(unittest.TestCase):
                 out = bytearray()
                 _encode_bulk(out, value)
                 self.assertEqual(_read_bulk(out, 0), (value, len(out)))
+
+
+class TestEncodeRdb(unittest.TestCase):
+    """The RDB file after +FULLRESYNC: $<len>\r\n and the file's bytes, and nothing after them.
+    It borrows a bulk string's header but has no \r\n at the end (stage CF8)."""
+
+    def encode(self, b: bytes) -> bytes:
+        out = bytearray()
+        _encode_rdb(out, b)
+        return bytes(out)
+
+    def test_header_then_bytes_with_no_crlf_after(self):
+        self.assertEqual(self.encode(b"REDIS0012"), b"$9\r\nREDIS0012")
+
+    def test_the_length_counts_bytes_including_crlf_inside_the_file(self):
+        self.assertEqual(self.encode(b"a\r\nb"), b"$4\r\na\r\nb")
+
+    def test_appends_to_what_is_there(self):
+        out = bytearray(b"+FULLRESYNC x 0\r\n")
+        _encode_rdb(out, b"abc")
+        self.assertEqual(out, b"+FULLRESYNC x 0\r\n$3\r\nabc")
 
 
 class TestEncodeArray(unittest.TestCase):
