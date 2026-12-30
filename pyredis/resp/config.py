@@ -1,26 +1,9 @@
-"""The settings: one shared Config object holding them, and how they are read (numbers the way
-Redis's config reads them, the save setting) and shown by CONFIG GET.
+"""Reading settings: numbers the way Redis's config reads them, the save setting, and the values
+CONFIG GET shows. The settings themselves are fields of server_state (state.py)."""
 
-Modules import the object (`from pyredis.resp.config import config`) and read its fields, so
-they always see the current values. Change its fields; never replace the object, since every
-module holds a reference to this one. Imports nothing from the project.
-"""
-
-import os
 import re
-from dataclasses import dataclass, field
 
-
-@dataclass
-class Config:
-    # Set by run_server from the command line, shown by CONFIG GET (config_get below)
-    dir: bytes = field(default_factory=lambda: os.fsencode(os.getcwd()))  # the path's exact bytes
-    dbfilename: bytes = b"dump.rdb"
-    # Redis's default save points: 3600 s and 1 change, 300 s and 100, or 60 s and 10000
-    save_params: list[tuple[int, int]] = field(default_factory=lambda: [(3600, 1), (300, 100), (60, 10000)])
-
-
-config = Config()
+from pyredis.resp.state import server_state
 
 _CONFIG_INT = re.compile(r"[+-]?[0-9]+")  # [0-9] is ASCII only (\d would take any script's digits)
 
@@ -63,11 +46,11 @@ def format_save_params(pairs: list[tuple[int, int]]) -> bytes:
 def config_get(name: bytes) -> bytes | None:
     """A setting's value as CONFIG GET shows it (name in lowercase), or None if Pyredis has no
     such setting. The names are listed one by one: a client's word must never reach an
-    arbitrary attribute of the config object."""
+    arbitrary attribute of server_state."""
     if name == b"dir":
-        return config.dir
+        return server_state.dir
     if name == b"dbfilename":
-        return config.dbfilename
+        return server_state.dbfilename
     if name == b"save":
-        return format_save_params(config.save_params)
+        return format_save_params(server_state.save_params)
     return None

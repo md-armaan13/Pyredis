@@ -11,6 +11,7 @@ from unittest import mock
 
 from pyredis.resp import replication
 from pyredis.resp.protocol import try_parse
+from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port
 
 
@@ -19,8 +20,8 @@ REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"  # the example in the CodeCr
 
 class TestReplicationInfo(unittest.TestCase):
     def test_a_master_by_default(self):
-        self.assertIsNone(replication.g_master_host)
-        with mock.patch.object(replication, "g_master_replid", REPLID):
+        self.assertIsNone(server_state.master_host)
+        with mock.patch.object(server_state, "master_replid", REPLID):
             self.assertEqual(
                 replication.replication_info(),
                 b"# Replication\r\nrole:master\r\nmaster_replid:" + REPLID.encode() + b"\r\nmaster_repl_offset:0\r\n",
@@ -28,8 +29,8 @@ class TestReplicationInfo(unittest.TestCase):
 
     def test_the_role_comes_from_the_master_address(self):
         # As in Redis: server.masterhost == NULL ? "master" : "slave". No role is stored
-        with mock.patch.object(replication, "g_master_host", "localhost"), \
-             mock.patch.object(replication, "g_master_port", 6379):
+        with mock.patch.object(server_state, "master_host", "localhost"), \
+             mock.patch.object(server_state, "master_port", 6379):
             self.assertIn(b"role:slave\r\n", replication.replication_info())
 
     def test_every_line_ends_with_crlf(self):
@@ -107,30 +108,30 @@ class TestSetMaster(unittest.TestCase):
     """replication_set_master: what --replicaof sets. The role follows the master's address."""
 
     def setUp(self):
-        self.enterContext(mock.patch.object(replication, "g_master_host", None))
-        self.enterContext(mock.patch.object(replication, "g_master_port", None))
+        self.enterContext(mock.patch.object(server_state, "master_host", None))
+        self.enterContext(mock.patch.object(server_state, "master_port", None))
 
     def test_a_replica(self):
         replication.replication_set_master("localhost 6379")
-        self.assertEqual((replication.g_master_host, replication.g_master_port), ("localhost", 6379))
+        self.assertEqual((server_state.master_host, server_state.master_port), ("localhost", 6379))
         self.assertIn(b"role:slave\r\n", replication.replication_info())
 
     def test_no_one_makes_it_a_master_again(self):
         replication.replication_set_master("localhost 6379")
         replication.replication_set_master("NO ONE")
-        self.assertEqual((replication.g_master_host, replication.g_master_port), (None, None))
+        self.assertEqual((server_state.master_host, server_state.master_port), (None, None))
         self.assertIn(b"role:master\r\n", replication.replication_info())
 
     def test_none_makes_it_a_master(self):
         replication.replication_set_master("localhost 6379")
         replication.replication_set_master(None)
-        self.assertEqual((replication.g_master_host, replication.g_master_port), (None, None))
+        self.assertEqual((server_state.master_host, server_state.master_port), (None, None))
 
     def test_an_invalid_value_changes_nothing(self):
         replication.replication_set_master("localhost 6379")
         with self.assertRaises(ValueError):
             replication.replication_set_master("otherhost abc")
-        self.assertEqual((replication.g_master_host, replication.g_master_port), ("localhost", 6379))
+        self.assertEqual((server_state.master_host, server_state.master_port), ("localhost", 6379))
 
 
 class TestReplicationIdAndOffset(unittest.TestCase):
@@ -138,13 +139,13 @@ class TestReplicationIdAndOffset(unittest.TestCase):
     startup (Redis's changeReplicationId), and the offset into it, 0 until commands are sent."""
 
     def test_the_id_is_40_random_hex_characters(self):
-        self.assertRegex(replication.g_master_replid, r"^[0-9a-f]{40}$")
-        self.assertTrue(replication.g_master_replid.isalnum())  # what the tester checks
+        self.assertRegex(server_state.master_replid, r"^[0-9a-f]{40}$")
+        self.assertTrue(server_state.master_replid.isalnum())  # what the tester checks
 
     def test_a_new_id_on_every_start(self):
         ids = {
             subprocess.run(
-                [sys.executable, "-c", "from pyredis.resp import replication; print(replication.g_master_replid)"],
+                [sys.executable, "-c", "from pyredis.resp.state import server_state; print(server_state.master_replid)"],
                 cwd=ROOT, capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": ROOT},
             ).stdout.strip()
             for _ in range(3)
@@ -156,7 +157,7 @@ class TestReplicationIdAndOffset(unittest.TestCase):
         self.assertEqual(replication.replication_info(), replication.replication_info())
 
     def test_the_offset_starts_at_0(self):
-        self.assertEqual(replication.g_master_repl_offset, 0)
+        self.assertEqual(server_state.master_repl_offset, 0)
         self.assertIn(b"master_repl_offset:0\r\n", replication.replication_info())
 
     def test_in_redis_order_after_the_role(self):
@@ -165,11 +166,11 @@ class TestReplicationIdAndOffset(unittest.TestCase):
         self.assertEqual(keys, [b"role", b"master_replid", b"master_repl_offset"])
 
     def test_a_replica_shows_them_too(self):
-        with mock.patch.object(replication, "g_master_host", "localhost"), \
-             mock.patch.object(replication, "g_master_port", 6379):
+        with mock.patch.object(server_state, "master_host", "localhost"), \
+             mock.patch.object(server_state, "master_port", 6379):
             text = replication.replication_info()
         self.assertIn(b"role:slave\r\n", text)
-        self.assertIn(b"master_replid:" + replication.g_master_replid.encode() + b"\r\n", text)
+        self.assertIn(b"master_replid:" + server_state.master_replid.encode() + b"\r\n", text)
 
 
 class TestPsyncReplies(unittest.TestCase):
@@ -179,12 +180,12 @@ class TestPsyncReplies(unittest.TestCase):
     REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
 
     def setUp(self):
-        self.enterContext(mock.patch.object(replication, "g_master_replid", self.REPLID))
-        self.enterContext(mock.patch.object(replication, "g_master_repl_offset", 0))
+        self.enterContext(mock.patch.object(server_state, "master_replid", self.REPLID))
+        self.enterContext(mock.patch.object(server_state, "master_repl_offset", 0))
 
     def test_fullresync_names_the_id_and_offset(self):
         self.assertEqual(replication.replication_fullresync_reply(), b"FULLRESYNC " + self.REPLID.encode() + b" 0")
-        with mock.patch.object(replication, "g_master_repl_offset", 87):
+        with mock.patch.object(server_state, "master_repl_offset", 87):
             self.assertEqual(replication.replication_fullresync_reply(), b"FULLRESYNC " + self.REPLID.encode() + b" 87")
 
     def test_continue_names_the_id_without_a_plus(self):
@@ -256,17 +257,17 @@ class HandshakeTestCase(unittest.TestCase):
 
 
     def setUp(self):
-        self.enterContext(mock.patch.object(replication, "g_master_sock", None))
-        self.enterContext(mock.patch.object(replication, "g_master_host", None))
-        self.enterContext(mock.patch.object(replication, "g_master_port", None))
-        self.enterContext(mock.patch.object(replication, "g_master_replid", "f" * 40))
-        self.enterContext(mock.patch.object(replication, "g_master_repl_offset", 0))
+        self.enterContext(mock.patch.object(server_state, "master_sock", None))
+        self.enterContext(mock.patch.object(server_state, "master_host", None))
+        self.enterContext(mock.patch.object(server_state, "master_port", None))
+        self.enterContext(mock.patch.object(server_state, "master_replid", "f" * 40))
+        self.enterContext(mock.patch.object(server_state, "master_repl_offset", 0))
         self.enterContext(mock.patch("builtins.print"))
 
     def master(self, *replies: bytes | None) -> FakeMaster:
         m = FakeMaster(list(replies) or FakeMaster.HANDSHAKE)
         self.addCleanup(m.close)
-        replication.g_master_host, replication.g_master_port = "127.0.0.1", m.port
+        server_state.master_host, server_state.master_port = "127.0.0.1", m.port
         return m
 
     def connect(self):
@@ -289,7 +290,7 @@ class TestHandshakePing(HandshakeTestCase):
         self.master()
         sock = self.connect()
         self.assertIsInstance(sock, socket.socket)
-        self.assertIs(replication.g_master_sock, sock)
+        self.assertIs(server_state.master_sock, sock)
 
     def test_exactly_one_connection(self):
         m = self.master()
@@ -306,11 +307,11 @@ class TestHandshakePing(HandshakeTestCase):
             with self.subTest(label):
                 self.master(reply, b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n")
                 self.assertIsNone(self.connect())
-                self.assertIsNone(replication.g_master_sock)
+                self.assertIsNone(server_state.master_sock)
 
     def test_nothing_listening(self):
         port = free_port()
-        replication.g_master_host, replication.g_master_port = "127.0.0.1", port
+        server_state.master_host, server_state.master_port = "127.0.0.1", port
         self.assertIsNone(self.connect())
 
     def test_the_timeout_is_redis_repl_timeout(self):
@@ -381,10 +382,10 @@ class TestHandshakeReplconf(HandshakeTestCase):
         for replies in [(b"+PONG\r\n", None), (b"+PONG\r\n", b"+OK\r\n", None),
                         (b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", None)]:
             with self.subTest(replies=replies):
-                replication.g_master_sock = None
+                server_state.master_sock = None
                 self.master(*replies)
                 self.assertIsNone(self.connect())
-                self.assertIsNone(replication.g_master_sock)  # set only after the whole handshake
+                self.assertIsNone(server_state.master_sock)  # set only after the whole handshake
 
 
 class TestHandshakePsync(HandshakeTestCase):
@@ -402,22 +403,22 @@ class TestHandshakePsync(HandshakeTestCase):
     def test_the_masters_id_and_offset_are_taken(self):
         self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 12\r\n")
         self.assertIsInstance(self.connect(), socket.socket)
-        self.assertEqual((replication.g_master_replid, replication.g_master_repl_offset), (FakeMaster.REPLID.decode(), 12))
+        self.assertEqual((server_state.master_replid, server_state.master_repl_offset), (FakeMaster.REPLID.decode(), 12))
 
     def test_a_malformed_fullresync_is_logged_not_fatal(self):
         # Redis: "Master replied with wrong +FULLRESYNC syntax." and carries on
         for reply in [b"+FULLRESYNC", b"+FULLRESYNC abc 0", b"+FULLRESYNC " + FakeMaster.REPLID + b" x",
                       b"+FULLRESYNC " + FakeMaster.REPLID + b" 0 extra"]:
             with self.subTest(reply=reply):
-                replication.g_master_replid, replication.g_master_repl_offset = "f" * 40, 0
+                server_state.master_replid, server_state.master_repl_offset = "f" * 40, 0
                 self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", reply + b"\r\n")
                 self.assertIsInstance(self.connect(), socket.socket)
-                self.assertEqual(replication.g_master_replid, "f" * 40)
+                self.assertEqual(server_state.master_replid, "f" * 40)
 
     def test_any_other_reply_ends_the_handshake(self):
         self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"-ERR no\r\n")
         self.assertIsNone(self.connect())
-        self.assertIsNone(replication.g_master_sock)
+        self.assertIsNone(server_state.master_sock)
 
     def test_what_follows_the_line_is_left_unread(self):
         # The RDB file comes straight after +FULLRESYNC, often in the same packet

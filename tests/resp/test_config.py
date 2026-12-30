@@ -1,4 +1,4 @@
-"""Tests for the RESP server's configuration: the flags, stored on the config object
+"""Tests for the RESP server's configuration: the flags, stored on server_state (state.py)
 through resp/config.py's table, and read back by CONFIG GET."""
 
 import ast
@@ -11,10 +11,11 @@ import unittest
 from unittest import mock
 
 from pyredis import __main__ as launcher
-from pyredis.resp.config import config, config_get, config_int, format_save_params, parse_save_params
+from pyredis.resp.config import config_get, config_int, format_save_params, parse_save_params
 from pyredis.resp.server import run_server
+from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port, launch, wait_for_port
-from tests.resp.helpers import fresh_config
+from tests.resp.helpers import fresh_server_state
 
 
 NAMES = (b"dir", b"dbfilename", b"save")
@@ -97,7 +98,7 @@ class TestRunServerStoresConfig(unittest.TestCase):
     stub, so no server is left running to share resp.db with later tests."""
 
     def setUp(self):
-        fresh_config(self)  # what run_server sets is put back after the test
+        fresh_server_state(self)  # what run_server sets is put back after the test
 
     def config_when_the_loop_starts(self, **kwargs) -> dict:
         # What CONFIG GET would show for every setting at the moment the loop starts
@@ -132,7 +133,7 @@ class TestRunServerStoresConfig(unittest.TestCase):
         self.assertEqual(seen[b"save"], b"60 1")
 
     def test_settings_not_given_keep_their_defaults(self):
-        config.dir, config.dbfilename = b"/the/default", b"default.rdb"
+        server_state.dir, server_state.dbfilename = b"/the/default", b"default.rdb"
         seen = self.config_when_the_loop_starts()
         self.assertEqual((seen[b"dir"], seen[b"dbfilename"]), (b"/the/default", b"default.rdb"))
 
@@ -207,10 +208,10 @@ REDIS_SAVE_VALUES = {
 
 class TestSaveParams(unittest.TestCase):
     """The save setting: "seconds changes" pairs, read like Redis's setConfigSaveOption, kept as
-    config.save_params, and shown tidied by CONFIG GET (made from the pairs when asked)."""
+    server_state.save_params, and shown tidied by CONFIG GET (made from the pairs when asked)."""
 
     def setUp(self):
-        fresh_config(self)
+        fresh_server_state(self)
 
     def test_pairs(self):
         self.assertEqual(parse_save_params("3600 1 300 100 60 10000"), [(3600, 1), (300, 100), (60, 10000)])
@@ -249,14 +250,15 @@ class TestSaveParams(unittest.TestCase):
                     parse_save_params(value)
 
     def test_config_get_shows_the_current_pairs(self):
-        config.save_params = [(60, 1), (300, 10)]
+        server_state.save_params = [(60, 1), (300, 10)]
         self.assertEqual(config_get(b"save"), b"60 1 300 10")
-        config.save_params = []
+        server_state.save_params = []
         self.assertEqual(config_get(b"save"), b"")
 
     def test_the_default_is_redis_default(self):
         # A fresh interpreter: the values before anything has set them
-        script = "from pyredis.resp.config import config, config_get; print(config_get(b'save'), config.save_params)"
+        script = ("from pyredis.resp.config import config_get; from pyredis.resp.state import server_state; "
+                  "print(config_get(b'save'), server_state.save_params)")
         r = subprocess.run(
             [sys.executable, "-c", script],
             cwd=ROOT, capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": ROOT},
@@ -268,7 +270,7 @@ class TestConfigGetValues(unittest.TestCase):
     """config_get: each setting Pyredis has, read from the server object when asked."""
 
     def setUp(self):
-        fresh_config(self, dir=b"/data", dbfilename=b"snap.rdb", save_params=[(60, 1)])
+        fresh_server_state(self, dir=b"/data", dbfilename=b"snap.rdb", save_params=[(60, 1)])
 
     def test_each_setting(self):
         self.assertEqual(shown_settings(), {b"dir": b"/data", b"dbfilename": b"snap.rdb", b"save": b"60 1"})

@@ -4,9 +4,10 @@ import sys
 import traceback
 
 from pyredis.resp.event_loop import run_event_loop
-from pyredis.resp.config import config, parse_save_params
+from pyredis.resp.config import parse_save_params
 from pyredis.resp.rdb import RDBError, rdb_load, rdb_path
 from pyredis.resp.replication import replication_connect, replication_set_master
+from pyredis.resp.state import server_state
 
 
 def run_server(
@@ -25,15 +26,15 @@ def run_server(
     server_socket.listen(10)
 
     server_socket.setblocking(False)
-    # A setting that wasn't given keeps its default (config.py). os.fsencode gives back the
+    # A setting that wasn't given keeps its default (state.py). os.fsencode gives back the
     # exact bytes of a path, even ones that aren't UTF-8
     if dir is not None:
-        config.dir = os.fsencode(dir)
+        server_state.dir = os.fsencode(dir)
     if dbfilename is not None:
-        config.dbfilename = os.fsencode(dbfilename)
+        server_state.dbfilename = os.fsencode(dbfilename)
     if save is not None:
         try:
-            config.save_params = parse_save_params(save)
+            server_state.save_params = parse_save_params(save)
         except ValueError as e:
             # Like Redis: a bad setting stops the server before it serves anyone
             print(f"Fatal config error: save {save!r}: {e}", file=sys.stderr)

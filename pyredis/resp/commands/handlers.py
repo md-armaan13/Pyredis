@@ -20,9 +20,7 @@ from pyredis.resp.config import config_get
 from pyredis.resp.db import db_get, db_keys, db_set
 from pyredis.resp.rdb import (
     RDBError,
-    rdb_add_changes,
     rdb_child_running,
-    rdb_lastsave,
     rdb_path,
     rdb_save,
     rdb_save_background,
@@ -33,6 +31,7 @@ from pyredis.resp.replication import (
     replication_info,
     replication_try_partial,
 )
+from pyredis.resp.state import server_state
 from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import INT64_MAX, _parse_int
 
@@ -95,7 +94,7 @@ def _set(c: Client) -> None:
         ttl_ms = n * 1000 if unit == b"EX" else n
 
     db_set(key, value, ttl_ms)
-    rdb_add_changes()
+    server_state.dirty += 1
     c.add_reply_simple(b"OK")
 
 
@@ -141,7 +140,7 @@ def _save(c: Client) -> None:
 
 
 def _lastsave(c: Client) -> None:
-    c.add_reply_int(rdb_lastsave())
+    c.add_reply_int(server_state.lastsave)
 
 
 def _bgsave(c: Client) -> None:

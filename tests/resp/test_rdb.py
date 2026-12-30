@@ -35,9 +35,9 @@ from pyredis.resp.rdb import (
     rdb_parse,
     rdb_save,
 )
-from pyredis.resp.config import config
+from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port
-from tests.resp.helpers import fresh_config
+from tests.resp.helpers import fresh_server_state
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 
@@ -413,9 +413,9 @@ class TestLoad(unittest.TestCase):
 
     def test_loading_doesnt_count_as_changes(self):
         # What was just loaded is what's on disk: nothing is unsaved (Redis shows 0 after loading)
-        with mock.patch.object(rdb_module, "g_dirty", 0):
+        with mock.patch.object(server_state, "dirty", 0):
             self.assertEqual(rdb_load(self.write(rdb(db0(pair(b"a", b"1"), pair(b"b", b"2"))))), 2)
-            self.assertEqual(rdb_module.rdb_changes(), 0)
+            self.assertEqual(server_state.dirty, 0)
 
     def test_a_corrupt_file_is_an_error_and_loads_nothing(self):
         data = rdb(db0(pair(b"a", b"1"), b"\x01" + string(b"list")))
@@ -631,7 +631,7 @@ class TestSave(SaveTestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
         self.path = os.fsencode(os.path.join(self.dir, "dump.rdb"))
-        self.enterContext(mock.patch.object(rdb_module, "g_lastsave", 1000))
+        self.enterContext(mock.patch.object(server_state, "lastsave", 1000))
 
     def test_writes_the_dump(self):
         db.db_set(b"foo", b"bar")
@@ -664,7 +664,7 @@ class TestSave(SaveTestCase):
     def test_updates_lastsave(self):
         before = int(time.time())
         rdb_save(self.path)
-        self.assertGreaterEqual(rdb_module.rdb_lastsave(), before)
+        self.assertGreaterEqual(server_state.lastsave, before)
 
     def test_a_failed_save_keeps_the_old_file_and_leaves_no_temp_file(self):
         with open(self.path, "wb") as f:
@@ -676,12 +676,12 @@ class TestSave(SaveTestCase):
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), b"old")
         self.assertEqual(os.listdir(self.dir), ["dump.rdb"])
-        self.assertEqual(rdb_module.rdb_lastsave(), 1000)
+        self.assertEqual(server_state.lastsave, 1000)
 
     def test_a_missing_directory_is_an_error(self):
         with self.assertRaises(RDBError):
             rdb_save(os.fsencode(os.path.join(self.dir, "no-dir", "dump.rdb")))
-        self.assertEqual(rdb_module.rdb_lastsave(), 1000)
+        self.assertEqual(server_state.lastsave, 1000)
 
 
 class ForkTestCase(unittest.TestCase):
@@ -716,23 +716,23 @@ class TestSaveBackground(ForkTestCase):
     def test_the_child_saves_and_the_parent_keeps_track_of_it(self):
         out, _ = self.run_script(
             "for i in range(5): db.db_set(b'k%d' % i, b'v')\n"
-            "before = rdb.rdb_lastsave()\n"
+            "before = rdb.server_state.lastsave\n"
             "pid = rdb.rdb_save_background(PATH)\n"
-            "out['pid_kept'] = rdb.g_child_pid == pid and pid != os.getpid()\n"
-            "out['tmp'] = os.fsdecode(rdb.g_child_tmp)\n"
+            "out['pid_kept'] = rdb.server_state.child_pid == pid and pid != os.getpid()\n"
+            "out['tmp'] = os.fsdecode(rdb.server_state.child_tmp)\n"
             "out['expected_tmp'] = os.path.join(DIR, f'temp-{pid}.rdb')\n"
             "_, status = os.waitpid(pid, 0)\n"
             "out['code'] = os.waitstatus_to_exitcode(status)\n"
             "out['keys'] = sorted(e.key.decode() for e in rdb.rdb_parse(open(PATH, 'rb').read()))\n"
             "out['files'] = sorted(os.listdir(DIR))\n"
-            "out['lastsave_unchanged'] = rdb.rdb_lastsave() == before\n"
+            "out['lastsave_unchanged'] = rdb.server_state.lastsave == before\n"
         )
         self.assertTrue(out["pid_kept"])
         self.assertEqual(out["tmp"], out["expected_tmp"])  # named after the child, not the parent
         self.assertEqual(out["code"], 0)
         self.assertEqual(out["keys"], ["k0", "k1", "k2", "k3", "k4"])
         self.assertEqual(out["files"], ["dump.rdb"])
-        # The child's g_lastsave is in the child's memory; the parent learns of the save later
+        # The child's server_state.lastsave is in the child's memory; the parent learns of the save later
         self.assertTrue(out["lastsave_unchanged"])
 
     def test_the_parent_does_not_wait_for_the_child(self):
@@ -753,7 +753,7 @@ class TestSaveBackground(ForkTestCase):
             "        rdb.rdb_save_background(PATH); out['second'] = 'started'\n"
             "    except rdb.RDBError as e:\n"
             "        out['second'] = str(e)\n"
-            "out['still_first'] = rdb.g_child_pid == pid\n"
+            "out['still_first'] = rdb.server_state.child_pid == pid\n"
             "os.waitpid(pid, 0)\n"
         )
         self.assertIn("in progress", out["second"])
@@ -818,7 +818,7 @@ class TestSaveBackground(ForkTestCase):
             "        rdb.rdb_save_background(PATH); out['error'] = None\n"
             "    except rdb.RDBError as e:\n"
             "        out['error'] = str(e)\n"
-            "out['child'] = rdb.g_child_pid\n"
+            "out['child'] = rdb.server_state.child_pid\n"
         )
         self.assertIn("fork", out["error"])
         self.assertIsNone(out["child"])
@@ -844,7 +844,7 @@ class TestCheckChild(ForkTestCase):
             "with mock.patch.object(rdb, 'rdb_save', lambda p: time.sleep(1)):\n"
             "    pid = rdb.rdb_save_background(PATH)\n"
             "t = time.perf_counter(); out['result'] = rdb.rdb_check_child(); out['took'] = time.perf_counter() - t\n"
-            "out['still_tracked'] = rdb.g_child_pid == pid\n"
+            "out['still_tracked'] = rdb.server_state.child_pid == pid\n"
             "os.waitpid(pid, 0)\n"
         )
         self.assertIs(out["result"], False)
@@ -854,13 +854,13 @@ class TestCheckChild(ForkTestCase):
     def test_success_updates_lastsave_and_reaps_the_child(self):
         out, stdout = self.run_script(
             "db.db_set(b'k', b'v')\n"
-            "rdb.g_lastsave = 0\n"
+            "rdb.server_state.lastsave = 0\n"
             "start = int(time.time())\n"
             "pid = rdb.rdb_save_background(PATH)\n"
             "time.sleep(0.5)\n"
             "out['result'] = rdb.rdb_check_child()\n"
-            "out['lastsave_updated'] = rdb.rdb_lastsave() >= start\n"
-            "out['cleared'] = rdb.g_child_pid is None and rdb.g_child_tmp is None\n"
+            "out['lastsave_updated'] = rdb.server_state.lastsave >= start\n"
+            "out['cleared'] = rdb.server_state.child_pid is None and rdb.server_state.child_tmp is None\n"
             "try:\n"
             "    os.waitpid(pid, os.WNOHANG); out['zombie'] = True\n"
             "except ChildProcessError:\n"
@@ -875,12 +875,12 @@ class TestCheckChild(ForkTestCase):
 
     def test_a_failed_save_keeps_lastsave(self):
         out, stdout = self.run_script(
-            "rdb.g_lastsave = 1000\n"
+            "rdb.server_state.lastsave = 1000\n"
             "pid = rdb.rdb_save_background(os.fsencode(os.path.join(DIR, 'missing', 'dump.rdb')))\n"
             "time.sleep(0.5)\n"
             "out['result'] = rdb.rdb_check_child()\n"
-            "out['lastsave'] = rdb.rdb_lastsave()\n"
-            "out['cleared'] = rdb.g_child_pid is None\n"
+            "out['lastsave'] = rdb.server_state.lastsave\n"
+            "out['cleared'] = rdb.server_state.child_pid is None\n"
         )
         self.assertIs(out["result"], True)
         self.assertEqual(out["lastsave"], 1000)
@@ -895,16 +895,16 @@ class TestCheckChild(ForkTestCase):
                 out, stdout = self.run_script(
                     "import signal\n"
                     + self.HALF_WRITTEN
-                    + "rdb.g_lastsave = 1000\n"
+                    + "rdb.server_state.lastsave = 1000\n"
                     "with mock.patch.object(rdb, 'rdb_save', half_written):\n"
                     "    pid = rdb.rdb_save_background(PATH)\n"
                     "time.sleep(0.3)\n"
                     f"os.kill(pid, signal.{sig}); time.sleep(0.3)\n"
-                    "out['temp_existed'] = os.path.exists(rdb.g_child_tmp)\n"
+                    "out['temp_existed'] = os.path.exists(rdb.server_state.child_tmp)\n"
                     "out['result'] = rdb.rdb_check_child()\n"
-                    "out['lastsave'] = rdb.rdb_lastsave()\n"
+                    "out['lastsave'] = rdb.server_state.lastsave\n"
                     "out['files'] = os.listdir(DIR)\n"
-                    "out['cleared'] = rdb.g_child_pid is None and rdb.g_child_tmp is None\n"
+                    "out['cleared'] = rdb.server_state.child_pid is None and rdb.server_state.child_tmp is None\n"
                 )
                 self.assertTrue(out["temp_existed"])
                 self.assertIs(out["result"], True)
@@ -915,12 +915,12 @@ class TestCheckChild(ForkTestCase):
     def test_a_child_reaped_elsewhere_is_logged_not_raised(self):
         # Raising here would stop the event loop, and so the whole server
         out, stdout = self.run_script(
-            "rdb.g_lastsave = 1000\n"
+            "rdb.server_state.lastsave = 1000\n"
             "pid = rdb.rdb_save_background(PATH)\n"
             "os.waitpid(pid, 0)\n"
             "out['result'] = rdb.rdb_check_child()\n"
-            "out['lastsave'] = rdb.rdb_lastsave()\n"
-            "out['cleared'] = rdb.g_child_pid is None and rdb.g_child_tmp is None\n"
+            "out['lastsave'] = rdb.server_state.lastsave\n"
+            "out['cleared'] = rdb.server_state.child_pid is None and rdb.server_state.child_tmp is None\n"
         )
         self.assertIs(out["result"], True)
         self.assertEqual(out["lastsave"], 1000)
@@ -936,7 +936,7 @@ class TestCheckChild(ForkTestCase):
             "time.sleep(0.3); os.kill(pid, signal.SIGKILL); time.sleep(0.3)\n"
             "with mock.patch.object(rdb.os, 'unlink', side_effect=PermissionError(13, 'Permission denied')):\n"
             "    out['result'] = rdb.rdb_check_child()\n"
-            "out['cleared'] = rdb.g_child_pid is None\n"
+            "out['cleared'] = rdb.server_state.child_pid is None\n"
         )
         self.assertIs(out["result"], True)
         self.assertTrue(out["cleared"])
@@ -947,7 +947,7 @@ class TestCheckChild(ForkTestCase):
             "first = rdb.rdb_save_background(PATH)\n"
             "time.sleep(0.5); rdb.rdb_check_child()\n"
             "second = rdb.rdb_save_background(PATH)\n"
-            "out['second_started'] = second != first and rdb.g_child_pid == second\n"
+            "out['second_started'] = second != first and rdb.server_state.child_pid == second\n"
             "os.waitpid(second, 0)\n"
         )
         self.assertTrue(out["second_started"])
@@ -975,16 +975,16 @@ class TestBackgroundSaveChanges(ForkTestCase):
 
     SCENARIO = (
         "real_save = rdb.rdb_save\n"
-        "db.db_set(b'd', b'1'); rdb.rdb_add_changes()\n"
+        "db.db_set(b'd', b'1'); rdb.server_state.dirty += 1\n"
         "with mock.patch.object(rdb, 'rdb_save', lambda p: (time.sleep(0.4), real_save(p))):\n"
         "    rdb.rdb_save_background(TARGET)\n"
-        "out['at_fork'] = rdb.rdb_changes()\n"
-        "db.db_set(b'e', b'1'); rdb.rdb_add_changes()\n"
-        "db.db_set(b'f', b'1'); rdb.rdb_add_changes()\n"
-        "out['during'] = rdb.rdb_changes()\n"
+        "out['at_fork'] = rdb.server_state.dirty\n"
+        "db.db_set(b'e', b'1'); rdb.server_state.dirty += 1\n"
+        "db.db_set(b'f', b'1'); rdb.server_state.dirty += 1\n"
+        "out['during'] = rdb.server_state.dirty\n"
         "time.sleep(0.8)\n"
         "rdb.rdb_check_child()\n"
-        "out['after'] = rdb.rdb_changes()\n"
+        "out['after'] = rdb.server_state.dirty\n"
     )
 
     def test_changes_made_during_the_save_stay_counted(self):
@@ -999,10 +999,10 @@ class TestBackgroundSaveChanges(ForkTestCase):
     def test_the_childs_own_reset_doesnt_reach_the_parent(self):
         # rdb_save sets the counter to 0, but in the child's memory
         out, _ = self.run_script(
-            "rdb.rdb_add_changes(5)\n"
+            "rdb.server_state.dirty += 5\n"
             "pid = rdb.rdb_save_background(PATH)\n"
             "os.waitpid(pid, 0)\n"
-            "out['before_check'] = rdb.rdb_changes()\n"
+            "out['before_check'] = rdb.server_state.dirty\n"
         )
         self.assertEqual(out["before_check"], 5)
 
@@ -1018,10 +1018,8 @@ class TestCron(unittest.TestCase):
     def setUp(self):
         self.now = float(self.LASTSAVE)
         self.enterContext(mock.patch("pyredis.resp.rdb._unix_now", side_effect=lambda: self.now))
-        for name, value in (("g_lastsave", self.LASTSAVE), ("g_dirty", 0), ("g_child_pid", None),
-                            ("g_lastbgsave_ok", True), ("g_lastbgsave_try", 0)):
-            self.enterContext(mock.patch.object(rdb_module, name, value))
-        fresh_config(self, dir=b"/data", dbfilename=b"dump.rdb", save_params=[(1, 1)])
+        # Every other field at its default: no changes, no child, the last save a success
+        fresh_server_state(self, dir=b"/data", dbfilename=b"dump.rdb", save_params=[(1, 1)], lastsave=self.LASTSAVE)
         self.fork = self.enterContext(mock.patch.object(rdb_module, "rdb_save_background", return_value=4242))
         self.log = self.enterContext(mock.patch("builtins.print"))
 
@@ -1030,7 +1028,7 @@ class TestCron(unittest.TestCase):
         return rdb_module.rdb_cron()
 
     def test_fires_once_more_than_the_seconds_have_passed(self):
-        rdb_module.g_dirty = 1
+        server_state.dirty = 1
         self.assertFalse(self.cron_at(1.0))   # now - lastsave == 1: not more than 1
         self.assertFalse(self.cron_at(1.99))
         self.assertTrue(self.cron_at(2.0))    # Redis: 2.0x s
@@ -1038,70 +1036,70 @@ class TestCron(unittest.TestCase):
         self.assertEqual(self.log.call_args.args[0], "1 changes in 1 seconds. Saving...")
 
     def test_not_enough_changes(self):
-        config.save_params = [(1, 3)]
-        rdb_module.g_dirty = 2
+        server_state.save_params = [(1, 3)]
+        server_state.dirty = 2
         self.assertFalse(self.cron_at(100))
-        rdb_module.g_dirty = 3
+        server_state.dirty = 3
         self.assertTrue(self.cron_at(100))
 
     def test_zero_changes_saves_even_with_nothing_changed(self):
-        config.save_params = [(60, 0)]
+        server_state.save_params = [(60, 0)]
         self.assertFalse(self.cron_at(60))
         self.assertTrue(self.cron_at(61))
 
     def test_no_save_points(self):
-        config.save_params = []
-        rdb_module.g_dirty = 10**6
+        server_state.save_params = []
+        server_state.dirty = 10**6
         self.assertFalse(self.cron_at(10**6))
         self.assertIsNone(rdb_module.rdb_next_cron_ms())
 
     def test_redis_defaults(self):
-        config.save_params = [(3600, 1), (300, 100), (60, 10000)]
-        rdb_module.g_dirty = 150
+        server_state.save_params = [(3600, 1), (300, 100), (60, 10000)]
+        server_state.dirty = 150
         self.assertFalse(self.cron_at(300))
         self.assertTrue(self.cron_at(301))
         self.assertEqual(self.log.call_args.args[0], "100 changes in 300 seconds. Saving...")
 
     def test_only_one_save_even_if_several_points_are_reached(self):
-        config.save_params = [(1, 1), (2, 1)]
-        rdb_module.g_dirty = 5
+        server_state.save_params = [(1, 1), (2, 1)]
+        server_state.dirty = 5
         self.assertTrue(self.cron_at(10))
         self.assertEqual(self.fork.call_count, 1)
 
     def test_nothing_while_a_save_runs(self):
-        rdb_module.g_dirty = 1
-        rdb_module.g_child_pid = 99
+        server_state.dirty = 1
+        server_state.child_pid = 99
         self.assertFalse(self.cron_at(10))
         self.fork.assert_not_called()
 
     def test_after_a_failure_waits_more_than_5_seconds_before_trying_again(self):
-        rdb_module.g_dirty = 1
-        rdb_module.g_lastbgsave_ok = False
-        rdb_module.g_lastbgsave_try = self.LASTSAVE + 2
+        server_state.dirty = 1
+        server_state.lastbgsave_ok = False
+        server_state.lastbgsave_try = self.LASTSAVE + 2
         self.assertFalse(self.cron_at(7))     # 5 s after the failed try: not more than 5
         self.assertTrue(self.cron_at(8))      # Redis: about 6 s later
-        rdb_module.g_lastbgsave_ok = True
+        server_state.lastbgsave_ok = True
         self.fork.reset_mock()
-        rdb_module.g_lastbgsave_try = self.LASTSAVE + 2
+        server_state.lastbgsave_try = self.LASTSAVE + 2
         self.assertTrue(self.cron_at(3))      # a success doesn't wait
 
     def test_a_failed_fork_is_logged_not_raised(self):
-        rdb_module.g_dirty = 1
+        server_state.dirty = 1
         self.fork.side_effect = RDBError("can't save in background: fork: Resource temporarily unavailable")
         self.assertTrue(self.cron_at(2))
         self.assertIn("fork", str(self.log.call_args.args[0]))
 
     def test_next_cron_ms_says_when_it_will_fire(self):
-        rdb_module.g_dirty = 1
+        server_state.dirty = 1
         self.now = self.LASTSAVE + 0.4
         self.assertEqual(rdb_module.rdb_next_cron_ms(), 1600)   # due at second +2
         self.now = self.LASTSAVE + 5
         self.assertEqual(rdb_module.rdb_next_cron_ms(), 0)
-        rdb_module.g_dirty = 0
+        server_state.dirty = 0
         self.assertIsNone(rdb_module.rdb_next_cron_ms())        # a write must come first
-        rdb_module.g_dirty = 1
-        rdb_module.g_lastbgsave_ok = False
-        rdb_module.g_lastbgsave_try = self.LASTSAVE + 5
+        server_state.dirty = 1
+        server_state.lastbgsave_ok = False
+        server_state.lastbgsave_try = self.LASTSAVE + 5
         self.assertEqual(rdb_module.rdb_next_cron_ms(), 6000)   # the retry delay
 
 
@@ -1111,12 +1109,12 @@ class TestBackgroundSaveStatus(ForkTestCase):
     def test_success_and_failure_set_the_status(self):
         out, _ = self.run_script(
             "pid = rdb.rdb_save_background(os.fsencode(os.path.join(DIR, 'missing', 'x.rdb')))\n"
-            "out['try_recorded'] = rdb.g_lastbgsave_try >= int(time.time()) - 1\n"
+            "out['try_recorded'] = rdb.server_state.lastbgsave_try >= int(time.time()) - 1\n"
             "time.sleep(0.4); rdb.rdb_check_child()\n"
-            "out['after_failure'] = rdb.g_lastbgsave_ok\n"
+            "out['after_failure'] = rdb.server_state.lastbgsave_ok\n"
             "pid = rdb.rdb_save_background(PATH)\n"
             "time.sleep(0.4); rdb.rdb_check_child()\n"
-            "out['after_success'] = rdb.g_lastbgsave_ok\n"
+            "out['after_success'] = rdb.server_state.lastbgsave_ok\n"
         )
         self.assertTrue(out["try_recorded"])
         self.assertIs(out["after_failure"], False)
@@ -1127,15 +1125,15 @@ class TestBackgroundSaveStatus(ForkTestCase):
             "with mock.patch.object(rdb.os, 'fork', side_effect=OSError(35, 'Resource temporarily unavailable')):\n"
             "    try: rdb.rdb_save_background(PATH)\n"
             "    except rdb.RDBError: pass\n"
-            "out['ok'] = rdb.g_lastbgsave_ok\n"
+            "out['ok'] = rdb.server_state.lastbgsave_ok\n"
         )
         self.assertIs(out["ok"], False)
 
     def test_a_successful_save_clears_a_failure(self):
         out, _ = self.run_script(
-            "rdb.g_lastbgsave_ok = False\n"
+            "rdb.server_state.lastbgsave_ok = False\n"
             "rdb.rdb_save(PATH)\n"
-            "out['ok'] = rdb.g_lastbgsave_ok\n"
+            "out['ok'] = rdb.server_state.lastbgsave_ok\n"
         )
         self.assertIs(out["ok"], True)
 
@@ -1175,7 +1173,7 @@ class TestRealRedisReadsOurFile(unittest.TestCase):
         for key, value in STRINGS.items():
             db.db_set(key, value)
         db.db_set(b"ttl", b"v", 600_000)
-        self.enterContext(mock.patch.object(rdb_module, "g_lastsave", 0))
+        self.enterContext(mock.patch.object(server_state, "lastsave", 0))
         rdb_save(os.fsencode(os.path.join(self.dir, "dump.rdb")))
 
     @unittest.skipUnless(shutil.which("redis-check-rdb"), "redis-check-rdb is not installed")

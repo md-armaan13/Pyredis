@@ -18,10 +18,10 @@ from pyredis.resp.commands import handlers, process_command
 from pyredis.resp.commands.errors import NOT_AN_INTEGER, CommandError, int_arg
 from pyredis.resp.commands.handlers import _config_get
 from pyredis.resp.commands.table import COMMANDS
-from pyredis.resp.config import config
 from pyredis.resp.protocol import try_parse
+from pyredis.resp.state import server_state
 from tests.helpers import ROOT
-from tests.resp.helpers import fresh_config
+from tests.resp.helpers import fresh_server_state
 
 
 def new_client(test: unittest.TestCase, *args: bytes) -> Client:
@@ -356,7 +356,7 @@ class TestConfigGet(unittest.TestCase):
     were recorded from redis-server 8.4."""
 
     def setUp(self):
-        fresh_config(self, dir=b"/tmp/redis-files", dbfilename=b"dump.rdb")
+        fresh_server_state(self, dir=b"/tmp/redis-files", dbfilename=b"dump.rdb")
 
     def get(self, *names: bytes) -> bytes:
         c = new_client(self, b"CONFIG", b"GET", *names)
@@ -399,24 +399,24 @@ class TestConfigGet(unittest.TestCase):
     def test_values_are_bulk_strings_whatever_their_bytes(self):
         # A path may hold spaces, CR/LF or bytes that aren't UTF-8; a simple string would break
         path = b"/tmp/a b\r\n+OK\xe9"
-        config.dir = path
+        server_state.dir = path
         self.assertEqual(self.get(b"dir"), b"*2\r\n$3\r\ndir\r\n$%d\r\n%s\r\n" % (len(path), path))
 
     def test_reading_does_not_change_the_config(self):
-        before = copy.deepcopy(vars(config))
+        before = copy.deepcopy(vars(server_state))
         self.get(b"DIR", b"nothing", b"DbFileName")
-        self.assertEqual(vars(config), before)
+        self.assertEqual(vars(server_state), before)
 
     def test_save_is_shown_from_the_save_points_tidied(self):
-        # One source: CONFIG GET save is made from config.save_params when asked
+        # One source: CONFIG GET save is made from server_state.save_params when asked
         for pairs, text in [([(3600, 1), (300, 100), (60, 10000)], b"3600 1 300 100 60 10000"),
                             ([(60, 1), (300, 10)], b"60 1 300 10"), ([], b"")]:
             with self.subTest(pairs=pairs):
-                config.save_params = pairs
+                server_state.save_params = pairs
                 self.assertEqual(self.get(b"save"), b"*2\r\n$4\r\nsave\r\n$%d\r\n%s\r\n" % (len(text), text))
 
     def test_a_value_is_read_when_asked_not_when_imported(self):
-        config.dbfilename = b"later.rdb"
+        server_state.dbfilename = b"later.rdb"
         self.assertEqual(self.get(b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$9\r\nlater.rdb\r\n")
 
 
@@ -425,7 +425,7 @@ class TestConfigDispatch(unittest.TestCase):
     lookupCommand does. Expected replies were recorded from redis-server 8.4."""
 
     def setUp(self):
-        fresh_config(self, dir=b"/tmp/redis-files", dbfilename=b"dump.rdb")
+        fresh_server_state(self, dir=b"/tmp/redis-files", dbfilename=b"dump.rdb")
 
     def test_config_get_reaches_its_handler(self):
         self.assertEqual(run(b"CONFIG", b"GET", b"dir"), b"*2\r\n$3\r\ndir\r\n$16\r\n/tmp/redis-files\r\n")
@@ -582,8 +582,8 @@ class TestSave(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
-        fresh_config(self, dir=os.fsencode(self.dir), dbfilename=b"snap.rdb")
-        self.enterContext(mock.patch.object(rdb, "g_lastsave", 1000))
+        fresh_server_state(self, dir=os.fsencode(self.dir), dbfilename=b"snap.rdb")
+        self.enterContext(mock.patch.object(server_state, "lastsave", 1000))
 
     def test_save_writes_the_file(self):
         db.db_set(b"foo", b"bar")
@@ -593,7 +593,7 @@ class TestSave(unittest.TestCase):
 
     def test_a_failed_save_replies_err_like_redis(self):
         # Redis logs the reason and sends the client only "-ERR"
-        config.dir = os.fsencode(os.path.join(self.dir, "missing"))
+        server_state.dir = os.fsencode(os.path.join(self.dir, "missing"))
         with mock.patch("builtins.print") as log:
             self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
         self.assertIn("Failed saving the DB", log.call_args.args[0])
@@ -609,7 +609,7 @@ class TestSave(unittest.TestCase):
         self.assertGreaterEqual(int(reply[1:-2]), before)
 
     def test_lastsave_is_unchanged_by_a_failed_save(self):
-        config.dir = os.fsencode(os.path.join(self.dir, "missing"))
+        server_state.dir = os.fsencode(os.path.join(self.dir, "missing"))
         with mock.patch("builtins.print"):
             run(b"SAVE")
         self.assertEqual(run(b"LASTSAVE"), b":1000\r\n")
@@ -629,8 +629,8 @@ class TestBgsave(unittest.TestCase):
 
     def setUp(self):
         # A trailing "/" on dir: the path must be joined like the one startup loads, not glued
-        fresh_config(self, dir=b"/data/", dbfilename=b"snap.rdb")
-        self.enterContext(mock.patch.object(rdb, "g_child_pid", None))
+        fresh_server_state(self, dir=b"/data/", dbfilename=b"snap.rdb")
+        self.enterContext(mock.patch.object(server_state, "child_pid", None))
         self.fork = self.enterContext(mock.patch("pyredis.resp.commands.handlers.rdb_save_background", return_value=4242))
 
     def test_starts_a_background_save_of_dir_and_dbfilename(self):
@@ -649,18 +649,18 @@ class TestBgsave(unittest.TestCase):
         self.fork.assert_not_called()
 
     def test_refused_while_a_save_runs(self):
-        rdb.g_child_pid = 4242
+        server_state.child_pid = 4242
         self.assertEqual(run(b"BGSAVE"), self.IN_PROGRESS)
         self.assertEqual(run(b"BGSAVE", b"SCHEDULE"), self.IN_PROGRESS)
         self.fork.assert_not_called()
 
     def test_the_syntax_is_checked_before_the_running_save(self):
         # Redis replied "syntax error" to BGSAVE NOW while a save was running
-        rdb.g_child_pid = 4242
+        server_state.child_pid = 4242
         self.assertEqual(run(b"BGSAVE", b"NOW"), self.SYNTAX)
 
     def test_save_is_refused_while_a_background_save_runs(self):
-        rdb.g_child_pid = 4242
+        server_state.child_pid = 4242
         with mock.patch("pyredis.resp.commands.handlers.rdb_save") as save:
             self.assertEqual(run(b"SAVE"), self.IN_PROGRESS)
         save.assert_not_called()
@@ -682,17 +682,15 @@ class TestChangeCounter(unittest.TestCase):
         db.g_heap.clear()
         self.addCleanup(db.g_map.clear)
         self.addCleanup(db.g_heap.clear)
-        self.enterContext(mock.patch.object(rdb, "g_dirty", 0))
-        self.enterContext(mock.patch.object(rdb, "g_lastsave", 1000))
         tmp = self.enterContext(tempfile.TemporaryDirectory())
-        fresh_config(self, dir=os.fsencode(tmp), dbfilename=b"dump.rdb")
+        fresh_server_state(self, dir=os.fsencode(tmp), dbfilename=b"dump.rdb", lastsave=1000)
 
     def test_every_successful_set_counts_one(self):
         run(b"SET", b"a", b"1")
         run(b"SET", b"a", b"1")  # the same value again still counts
         run(b"SET", b"b", b"2", b"PX", b"1000")
         run(b"SET", b"c", b"3", b"EX", b"10")
-        self.assertEqual(rdb.rdb_changes(), 4)
+        self.assertEqual(server_state.dirty, 4)
 
     def test_reads_and_other_commands_dont_count(self):
         run(b"SET", b"a", b"1")
@@ -700,7 +698,7 @@ class TestChangeCounter(unittest.TestCase):
                     (b"LASTSAVE",), (b"CONFIG", b"GET", b"dir")]:
             with self.subTest(cmd=cmd):
                 run(*cmd)
-                self.assertEqual(rdb.rdb_changes(), 1)
+                self.assertEqual(server_state.dirty, 1)
 
     def test_a_rejected_set_doesnt_count(self):
         # Validate first, then change data: a rejected SET changed nothing
@@ -708,7 +706,7 @@ class TestChangeCounter(unittest.TestCase):
                     (b"SET", b"a", b"1", b"PX", b"0"), (b"SET", b"a", b"1", b"PX", b"1", b"EX", b"1"), (b"SET", b"a")]:
             with self.subTest(cmd=cmd):
                 self.assertTrue(run(*cmd).startswith(b"-"))
-                self.assertEqual(rdb.rdb_changes(), 0)
+                self.assertEqual(server_state.dirty, 0)
 
     def test_expiry_doesnt_count(self):
         with mock.patch("pyredis.resp.db.now_ms", return_value=1_000_000):
@@ -717,22 +715,22 @@ class TestChangeCounter(unittest.TestCase):
             run(b"GET", b"k")  # lazy expiry deletes it
             db.process_key_deletion(1_000_500)
         self.assertIsNone(db.g_map.lookup(b"k"))
-        self.assertEqual(rdb.rdb_changes(), 1)
+        self.assertEqual(server_state.dirty, 1)
 
     def test_save_resets_it(self):
         run(b"SET", b"a", b"1")
         run(b"SET", b"b", b"2")
         self.assertEqual(run(b"SAVE"), b"+OK\r\n")
-        self.assertEqual(rdb.rdb_changes(), 0)
+        self.assertEqual(server_state.dirty, 0)
         run(b"SET", b"c", b"3")
-        self.assertEqual(rdb.rdb_changes(), 1)
+        self.assertEqual(server_state.dirty, 1)
 
     def test_a_failed_save_keeps_it(self):
         run(b"SET", b"a", b"1")
-        config.dir = b"/nonexistent/dir"
+        server_state.dir = b"/nonexistent/dir"
         with mock.patch("builtins.print"):
             self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
-        self.assertEqual(rdb.rdb_changes(), 1)
+        self.assertEqual(server_state.dirty, 1)
 
 
 class TestInfo(unittest.TestCase):
@@ -745,7 +743,7 @@ class TestInfo(unittest.TestCase):
 
     def setUp(self):
         # The ID is random on every start; a fixed one makes the replies comparable byte for byte
-        self.enterContext(mock.patch("pyredis.resp.replication.g_master_replid", self.REPLID))
+        self.enterContext(mock.patch.object(server_state, "master_replid", self.REPLID))
 
     def test_replication(self):
         self.assertEqual(run(b"INFO", b"replication"), self.REPLICATION)
@@ -774,8 +772,8 @@ class TestInfo(unittest.TestCase):
 
     def test_a_section_is_built_when_asked_for(self):
         # The table holds functions, so the reply shows the state now, not at import time
-        with mock.patch("pyredis.resp.replication.g_master_host", "localhost"), \
-             mock.patch("pyredis.resp.replication.g_master_port", 6379):
+        with mock.patch.object(server_state, "master_host", "localhost"), \
+             mock.patch.object(server_state, "master_port", 6379):
             self.assertIn(b"role:slave\r\n", run(b"INFO", b"replication"))
 
 
@@ -847,8 +845,8 @@ class TestPsync(unittest.TestCase):
     REPLID = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
 
     def setUp(self):
-        self.enterContext(mock.patch("pyredis.resp.replication.g_master_replid", self.REPLID))
-        self.enterContext(mock.patch("pyredis.resp.replication.g_master_repl_offset", 0))
+        self.enterContext(mock.patch.object(server_state, "master_replid", self.REPLID))
+        self.enterContext(mock.patch.object(server_state, "master_repl_offset", 0))
         self.log = self.enterContext(mock.patch("builtins.print"))
 
     def logged(self) -> list[str]:
@@ -867,8 +865,8 @@ class TestPsync(unittest.TestCase):
 
     def test_the_reply_shows_the_id_and_offset_at_that_moment(self):
         # Read when PSYNC runs: a replica adopts its master's ID after startup
-        with mock.patch("pyredis.resp.replication.g_master_replid", "f" * 40), \
-             mock.patch("pyredis.resp.replication.g_master_repl_offset", 87):
+        with mock.patch.object(server_state, "master_replid", "f" * 40), \
+             mock.patch.object(server_state, "master_repl_offset", 87):
             self.assertEqual(run(b"PSYNC", b"?", b"-1"), b"+FULLRESYNC " + b"f" * 40 + b" 87\r\n")
 
     def test_its_own_id_still_gets_a_full_resync(self):

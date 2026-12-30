@@ -15,9 +15,9 @@ import time
 import sys
 from dataclasses import dataclass
 
-from pyredis.resp.config import config
 from pyredis.resp.db import db_items, db_set
 from pyredis.resp.protocol import _parse_int
+from pyredis.resp.state import server_state
 
 RDB_VERSION = (
     12  # the version saved, and the newest one loaded (Redis 7.4 to 8.x write 12)
@@ -354,32 +354,6 @@ def rdb_dump() -> bytes:
     return bytes(out)
 
 
-g_lastsave = int(
-    time.time()
-)  # Unix time of the last successful save; startup counts as one
-g_child_pid = None
-g_child_tmp = None
-g_dirty = 0
-g_dirty_before_bgsave = 0
-g_lastbgsave_ok = (
-    True  # did the last background save succeed (Redis's lastbgsave_status)
-)
-g_lastbgsave_try = 0  # Unix time (s) of the last background save attempt
-
-
-def rdb_lastsave() -> int:
-    return g_lastsave
-
-
-def rdb_add_changes(n: int = 1) -> None:
-    global g_dirty
-    g_dirty += n
-
-
-def rdb_changes() -> int:
-    return g_dirty
-
-
 def _fsync_dir(directory: bytes) -> None:
     # Make the rename itself survive a crash (Redis's fsyncFileDir). Some filesystems
     # can't fsync a directory; Redis ignores those two errors
@@ -400,7 +374,6 @@ def rdb_save(path: bytes) -> None:
 
     Raises RDBError, leaving no temporary file behind, if the file can't be written.
     """
-    global g_lastsave, g_dirty, g_lastbgsave_ok
     directory = os.path.dirname(path) or b"."
     tmp = os.path.join(directory, b"temp-%d.rdb" % os.getpid())
     data = rdb_dump()
@@ -415,9 +388,9 @@ def rdb_save(path: bytes) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise RDBError(f"can't save to {os.fsdecode(path)}: {e.strerror}") from e
-    g_lastsave = int(time.time())
-    g_dirty = 0
-    g_lastbgsave_ok = True
+    server_state.lastsave = int(time.time())
+    server_state.dirty = 0
+    server_state.lastbgsave_ok = True
 
 
 def rdb_save_background(path: bytes) -> int:
@@ -427,21 +400,15 @@ def rdb_save_background(path: bytes) -> int:
 
     Raises RDBError if the fork fails.
     """
-    global \
-        g_child_pid, \
-        g_child_tmp, \
-        g_dirty_before_bgsave, \
-        g_lastbgsave_ok, \
-        g_lastbgsave_try
-    if g_child_pid is not None:
+    if server_state.child_pid is not None:
         raise RDBError("Background save already in progress")
     sys.stdout.flush()
-    g_lastbgsave_try = int(_unix_now())
+    server_state.lastbgsave_try = int(_unix_now())
 
     try:
         pid = os.fork()
     except OSError as e:
-        g_lastbgsave_ok = False
+        server_state.lastbgsave_ok = False
         raise RDBError(f"can't save in background: fork: {e.strerror}") from e
     if pid == 0:
         code = 1
@@ -453,10 +420,10 @@ def rdb_save_background(path: bytes) -> int:
         finally:
             os._exit(code)
     if pid > 0:
-        g_child_pid = pid
+        server_state.child_pid = pid
         directory = os.path.dirname(path) or b"."
-        g_child_tmp = os.path.join(directory, b"temp-%d.rdb" % g_child_pid)
-        g_dirty_before_bgsave = g_dirty
+        server_state.child_tmp = os.path.join(directory, b"temp-%d.rdb" % server_state.child_pid)
+        server_state.dirty_before_bgsave = server_state.dirty
 
         print(f"Background saving started by pid {pid}", flush=True)
 
@@ -471,15 +438,14 @@ def rdb_check_child() -> bool:
     Returns True if a background save ended during this call. Problems are logged, never
     raised: this runs inside the event loop, where an exception would stop the server.
     """
-    global g_child_pid, g_child_tmp, g_lastsave, g_dirty, g_lastbgsave_ok
-    if g_child_pid is None:
+    if server_state.child_pid is None:
         return False
     try:
-        pid, status = os.waitpid(g_child_pid, os.WNOHANG)
+        pid, status = os.waitpid(server_state.child_pid, os.WNOHANG)
     except OSError as e:
         print(f"Background saving error: waitpid: {e.strerror}", flush=True)
-        g_lastbgsave_ok = False
-        g_child_pid = g_child_tmp = None
+        server_state.lastbgsave_ok = False
+        server_state.child_pid = server_state.child_tmp = None
         return True
 
     if pid == 0:
@@ -488,33 +454,33 @@ def rdb_check_child() -> bool:
     code = os.waitstatus_to_exitcode(status)
     if code == 0:
         print("Background saving terminated with success", flush=True)
-        g_lastsave = int(time.time())
-        g_dirty -= g_dirty_before_bgsave
-        g_lastbgsave_ok = True
+        server_state.lastsave = int(time.time())
+        server_state.dirty -= server_state.dirty_before_bgsave
+        server_state.lastbgsave_ok = True
     else:
-        g_lastbgsave_ok = False
+        server_state.lastbgsave_ok = False
         if code > 0:
             print("Background saving error", flush=True)
         else:
             print(f"Background saving terminated by signal {-code}", flush=True)
 
         try:
-            os.unlink(g_child_tmp)
+            os.unlink(server_state.child_tmp)
         except FileNotFoundError:
             pass
         except OSError as e:
-            print(f"Can't remove {os.fsdecode(g_child_tmp)}: {e.strerror}", flush=True)
+            print(f"Can't remove {os.fsdecode(server_state.child_tmp)}: {e.strerror}", flush=True)
 
-    g_child_pid = g_child_tmp = None
+    server_state.child_pid = server_state.child_tmp = None
     return True
 
 
 def rdb_child_running() -> bool:
-    return g_child_pid is not None
+    return server_state.child_pid is not None
 
 
 def rdb_path() -> bytes:
-    return os.path.join(config.dir, config.dbfilename)
+    return os.path.join(server_state.dir, server_state.dbfilename)
 
 
 # The timer: starting a background save when a save point is reached (part of Redis's serverCron)
@@ -531,9 +497,9 @@ def _unix_now() -> float:
 def _save_point_due(seconds: int) -> int:
     # The first whole second at which Redis's test passes: "now - lastsave > seconds" and,
     # after a failed background save, "now - lastbgsave_try > BGSAVE_RETRY_DELAY_S" too
-    due = g_lastsave + seconds + 1
-    if not g_lastbgsave_ok:
-        due = max(due, g_lastbgsave_try + BGSAVE_RETRY_DELAY_S + 1)
+    due = server_state.lastsave + seconds + 1
+    if not server_state.lastbgsave_ok:
+        due = max(due, server_state.lastbgsave_try + BGSAVE_RETRY_DELAY_S + 1)
     return due
 
 
@@ -542,11 +508,11 @@ def rdb_cron() -> bool:
     loop. A point (seconds, changes) is reached when at least `changes` writes have happened
     and more than `seconds` whole seconds have passed since the last save. The first point
     reached wins. Returns True if it tried to start one. Problems are logged, never raised."""
-    if g_child_pid is not None:
+    if server_state.child_pid is not None:
         return False  # one save at a time
     now = int(_unix_now())
-    for seconds, changes in config.save_params:
-        if g_dirty >= changes and now >= _save_point_due(seconds):
+    for seconds, changes in server_state.save_params:
+        if server_state.dirty >= changes and now >= _save_point_due(seconds):
             print(f"{changes} changes in {seconds} seconds. Saving...", flush=True)
             try:
                 rdb_save_background(rdb_path())
@@ -564,10 +530,10 @@ def rdb_next_cron_ms() -> int | None:
     asks again, so waiting for one needs no wake-up. Redis wakes 10 times a second whatever
     happens; this lets an idle Pyredis sleep instead.
     """
-    if g_child_pid is not None:
+    if server_state.child_pid is not None:
         return None
     due = min(
-        (_save_point_due(s) for s, c in config.save_params if g_dirty >= c), default=None
+        (_save_point_due(s) for s, c in server_state.save_params if server_state.dirty >= c), default=None
     )
     if due is None:
         return None

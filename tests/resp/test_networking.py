@@ -14,7 +14,6 @@ from unittest import mock
 from pyredis.resp import db, networking, rdb
 from pyredis.resp.client import Client
 from pyredis.resp.commands.table import COMMANDS
-from pyredis.resp.config import config
 from pyredis.resp.networking import (
     CHILD_CHECK_INTERVAL_MS,
     MAX_POLL_TIMEOUT_MS,
@@ -23,6 +22,7 @@ from pyredis.resp.networking import (
     next_timeout_ms,
     process_timers,
 )
+from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port, wait_for_port
 from tests.resp.helpers import resp_server_thread
 
@@ -45,8 +45,8 @@ class FakeClockTestCase(unittest.TestCase):
         db.g_heap.clear()
         # These tests are about TTL deadlines: no save points (and no pending changes left by
         # other tests' SETs) that could fall due and wake the loop
-        self.enterContext(mock.patch.object(config, "save_params", []))
-        self.enterContext(mock.patch.object(rdb, "g_dirty", 0))
+        self.enterContext(mock.patch.object(server_state, "save_params", []))
+        self.enterContext(mock.patch.object(server_state, "dirty", 0))
         self.now = self.NOW
         for target in ("pyredis.resp.db.now_ms", "pyredis.resp.networking.now_ms"):
             patcher = mock.patch(target, side_effect=lambda: self.now)
@@ -87,7 +87,7 @@ class TestNextTimeoutWithABackgroundSave(FakeClockTestCase):
 
     def setUp(self):
         super().setUp()
-        self.enterContext(mock.patch.object(rdb, "g_child_pid", 12345))
+        self.enterContext(mock.patch.object(server_state, "child_pid", 12345))
 
     def test_the_interval_is_redis_hz_10(self):
         self.assertEqual(CHILD_CHECK_INTERVAL_MS, 100)
@@ -111,7 +111,7 @@ class TestNextTimeoutWithABackgroundSave(FakeClockTestCase):
 
     def test_once_the_child_is_gone_the_deadline_rules_again(self):
         db.db_set(b"k", b"v", 3_600_000)
-        rdb.g_child_pid = None
+        server_state.child_pid = None
         self.assertEqual(next_timeout_ms(), 3_600_000)
 
 
@@ -123,36 +123,36 @@ class TestNextTimeoutWithSavePoints(FakeClockTestCase):
         super().setUp()
         self.unix = 1_800_000_000.25
         self.enterContext(mock.patch("pyredis.resp.rdb._unix_now", side_effect=lambda: self.unix))
-        self.enterContext(mock.patch.object(rdb, "g_lastsave", 1_800_000_000))
-        self.enterContext(mock.patch.object(rdb, "g_lastbgsave_ok", True))
-        self.enterContext(mock.patch.object(rdb, "g_child_pid", None))
-        config.save_params = [(60, 1), (5, 100)]
+        self.enterContext(mock.patch.object(server_state, "lastsave", 1_800_000_000))
+        self.enterContext(mock.patch.object(server_state, "lastbgsave_ok", True))
+        self.enterContext(mock.patch.object(server_state, "child_pid", None))
+        server_state.save_params = [(60, 1), (5, 100)]
 
     def test_not_enough_changes_means_no_wake_up(self):
         self.assertEqual(next_timeout_ms(), -1)
 
     def test_wakes_when_the_point_falls_due(self):
-        rdb.g_dirty = 1
+        server_state.dirty = 1
         # due at lastsave + 60 + 1 = second ...061; now is ...000.25
         self.assertEqual(next_timeout_ms(), 60_750)
 
     def test_the_soonest_reachable_point_wins(self):
-        rdb.g_dirty = 100
+        server_state.dirty = 100
         self.assertEqual(next_timeout_ms(), 5_750)
 
     def test_a_sooner_ttl_deadline_still_wins(self):
-        rdb.g_dirty = 1
+        server_state.dirty = 1
         db.db_set(b"k", b"v", 40)
         self.assertEqual(next_timeout_ms(), 40)
 
     def test_overdue_means_do_not_sleep(self):
-        rdb.g_dirty = 1
+        server_state.dirty = 1
         self.unix += 120
         self.assertEqual(next_timeout_ms(), 0)
 
     def test_while_a_child_runs_the_child_check_rules(self):
-        rdb.g_dirty = 100
-        rdb.g_child_pid = 4242
+        server_state.dirty = 100
+        server_state.child_pid = 4242
         self.assertEqual(next_timeout_ms(), CHILD_CHECK_INTERVAL_MS)
 
 
