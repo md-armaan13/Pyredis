@@ -15,7 +15,7 @@ import time
 import sys
 from dataclasses import dataclass
 
-from pyredis.resp.config import config_int, g_config
+from pyredis.resp.config import config
 from pyredis.resp.db import db_items, db_set
 from pyredis.resp.protocol import _parse_int
 
@@ -514,48 +514,7 @@ def rdb_child_running() -> bool:
 
 
 def rdb_path() -> bytes:
-    path = os.path.join(g_config[b"dir"], g_config[b"dbfilename"])
-    return path
-
-
-# Save points: (seconds, changes) pairs. The timer starts a BGSAVE once, for any pair, at
-# least `changes` writes have happened and `seconds` have passed since the last save
-
-
-def parse_save_params(text: str) -> list[tuple[int, int]]:
-    """Read the save setting the way Redis's setConfigSaveOption does: "seconds changes"
-    pairs, seconds at least 1 and changes at least 0; "" means no save points.
-
-    Each word is a number as Redis reads config numbers (config_int): a sign and leading
-    zeros are fine ("+60 01" is 60 1); "1.5", "6_0" or non-ASCII digits are not.
-    Raises ValueError("Invalid save parameters").
-    """
-    words = text.split()  # like Redis: any run of whitespace separates words
-    numbers = [config_int(w) for w in words]
-    if len(words) % 2 or None in numbers:
-        raise ValueError("Invalid save parameters")
-    pairs = list(zip(numbers[0::2], numbers[1::2]))
-    if any(seconds < 1 or changes < 0 for seconds, changes in pairs):
-        raise ValueError("Invalid save parameters")
-    return pairs
-
-
-g_save_params: list[tuple[int, int]] = parse_save_params(os.fsdecode(g_config[b"save"]))
-
-
-def rdb_save_params() -> list[tuple[int, int]]:
-    return g_save_params
-
-
-def rdb_set_save_params(text: str) -> None:
-    """Set the save points ("" turns them off). CONFIG GET save shows them tidied, as Redis
-    does ("+60 01" becomes "60 1"). An invalid text raises ValueError and changes nothing."""
-    global g_save_params
-    pairs = parse_save_params(text)
-    g_save_params = pairs
-    g_config[b"save"] = " ".join(
-        f"{seconds} {changes}" for seconds, changes in pairs
-    ).encode()
+    return os.path.join(config.dir, config.dbfilename)
 
 
 # The timer: starting a background save when a save point is reached (part of Redis's serverCron)
@@ -586,7 +545,7 @@ def rdb_cron() -> bool:
     if g_child_pid is not None:
         return False  # one save at a time
     now = int(_unix_now())
-    for seconds, changes in g_save_params:
+    for seconds, changes in config.save_params:
         if g_dirty >= changes and now >= _save_point_due(seconds):
             print(f"{changes} changes in {seconds} seconds. Saving...", flush=True)
             try:
@@ -608,7 +567,7 @@ def rdb_next_cron_ms() -> int | None:
     if g_child_pid is not None:
         return None
     due = min(
-        (_save_point_due(s) for s, c in g_save_params if g_dirty >= c), default=None
+        (_save_point_due(s) for s, c in config.save_params if g_dirty >= c), default=None
     )
     if due is None:
         return None

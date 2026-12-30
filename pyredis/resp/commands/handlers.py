@@ -16,7 +16,7 @@ from pyredis.resp.commands.errors import (
     unrecognized_replconf_option,
     wrong_arity,
 )
-from pyredis.resp.config import g_config
+from pyredis.resp.config import config_get
 from pyredis.resp.db import db_get, db_keys, db_set
 from pyredis.resp.rdb import (
     RDBError,
@@ -117,8 +117,9 @@ def _config_get(c: Client) -> None:
     found: dict[bytes, tuple[bytes, bytes]] = {}
     for name in c.argv[2:]:
         key = name.lower()
-        if key in g_config and key not in found:
-            found[key] = (name, g_config[key])
+        value = config_get(key)
+        if value is not None and key not in found:
+            found[key] = (name, value)
 
     c.add_reply_array_len(2 * len(found))
     for name, value in found.values():
@@ -150,9 +151,8 @@ def _bgsave(c: Client) -> None:
     if not (
         len(c.argv) == 1 or (len(c.argv) == 2 and c.argv[1].lower() == b"schedule")
     ):
-        raise CommandError(
-            SYNTAX_ERROR
-        )  # checked first, as in Redis, even during a save
+        # Checked first, as in Redis, even during a save
+        raise CommandError(SYNTAX_ERROR)
 
     if rdb_child_running():
         raise CommandError(BGSAVE_IN_PROGRESS)

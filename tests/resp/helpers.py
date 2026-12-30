@@ -8,6 +8,18 @@ from unittest import mock
 from tests.helpers import free_port
 
 
+def fresh_config(test, **fields) -> None:
+    """The shared config object (config.py) with its default values, and any fields given, for
+    the length of the test; the old values come back afterwards.
+
+    Its fields are patched, never the object itself: every module holds a reference to it,
+    so a new object would only be seen by the test.
+    """
+    from pyredis.resp.config import Config, config
+
+    test.enterContext(mock.patch.multiple(config, **{**vars(Config()), **fields}))
+
+
 class _StopServer(Exception):
     pass
 
@@ -20,6 +32,7 @@ def resp_server_thread(test, **kwargs) -> socket.socket:
     """
     from pyredis.resp import event_loop, server
 
+    fresh_config(test)  # run_server sets config fields: put them back afterwards
     port = free_port()
     stop = threading.Event()
     real_timers, real_loop = event_loop.process_timers, server.run_event_loop

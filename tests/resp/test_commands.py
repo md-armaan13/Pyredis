@@ -1,5 +1,6 @@
 """Unit tests for pyredis/resp/commands/: dispatch, arity, Redis-style error replies, and the handlers."""
 
+import copy
 import inspect
 import json
 import os
@@ -11,14 +12,16 @@ import time
 import unittest
 from unittest import mock
 
-from pyredis.resp import config, db, rdb
+from pyredis.resp import db, rdb
 from pyredis.resp.client import Client
 from pyredis.resp.commands import handlers, process_command
 from pyredis.resp.commands.errors import NOT_AN_INTEGER, CommandError, int_arg
 from pyredis.resp.commands.handlers import _config_get
 from pyredis.resp.commands.table import COMMANDS
+from pyredis.resp.config import config
 from pyredis.resp.protocol import try_parse
 from tests.helpers import ROOT
+from tests.resp.helpers import fresh_config
 
 
 def new_client(test: unittest.TestCase, *args: bytes) -> Client:
@@ -169,7 +172,7 @@ class TestIntArg(unittest.TestCase):
             with self.subTest(word=word):
                 with self.assertRaises(CommandError) as cm:
                     int_arg(word)
-                self.assertEqual(cm.exception.message, NOT_AN_INTEGER)
+                self.assertEqual(str(cm.exception), NOT_AN_INTEGER)
 
 
 class TestUnknownCommand(unittest.TestCase):
@@ -353,7 +356,7 @@ class TestConfigGet(unittest.TestCase):
     were recorded from redis-server 8.4."""
 
     def setUp(self):
-        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/tmp/redis-files", b"dbfilename": b"dump.rdb"}))
+        fresh_config(self, dir=b"/tmp/redis-files", dbfilename=b"dump.rdb")
 
     def get(self, *names: bytes) -> bytes:
         c = new_client(self, b"CONFIG", b"GET", *names)
@@ -396,13 +399,25 @@ class TestConfigGet(unittest.TestCase):
     def test_values_are_bulk_strings_whatever_their_bytes(self):
         # A path may hold spaces, CR/LF or bytes that aren't UTF-8; a simple string would break
         path = b"/tmp/a b\r\n+OK\xe9"
-        config.g_config[b"dir"] = path
+        config.dir = path
         self.assertEqual(self.get(b"dir"), b"*2\r\n$3\r\ndir\r\n$%d\r\n%s\r\n" % (len(path), path))
 
     def test_reading_does_not_change_the_config(self):
-        before = dict(config.g_config)
+        before = copy.deepcopy(vars(config))
         self.get(b"DIR", b"nothing", b"DbFileName")
-        self.assertEqual(config.g_config, before)
+        self.assertEqual(vars(config), before)
+
+    def test_save_is_shown_from_the_save_points_tidied(self):
+        # One source: CONFIG GET save is made from config.save_params when asked
+        for pairs, text in [([(3600, 1), (300, 100), (60, 10000)], b"3600 1 300 100 60 10000"),
+                            ([(60, 1), (300, 10)], b"60 1 300 10"), ([], b"")]:
+            with self.subTest(pairs=pairs):
+                config.save_params = pairs
+                self.assertEqual(self.get(b"save"), b"*2\r\n$4\r\nsave\r\n$%d\r\n%s\r\n" % (len(text), text))
+
+    def test_a_value_is_read_when_asked_not_when_imported(self):
+        config.dbfilename = b"later.rdb"
+        self.assertEqual(self.get(b"dbfilename"), b"*2\r\n$10\r\ndbfilename\r\n$9\r\nlater.rdb\r\n")
 
 
 class TestConfigDispatch(unittest.TestCase):
@@ -410,7 +425,7 @@ class TestConfigDispatch(unittest.TestCase):
     lookupCommand does. Expected replies were recorded from redis-server 8.4."""
 
     def setUp(self):
-        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/tmp/redis-files", b"dbfilename": b"dump.rdb"}))
+        fresh_config(self, dir=b"/tmp/redis-files", dbfilename=b"dump.rdb")
 
     def test_config_get_reaches_its_handler(self):
         self.assertEqual(run(b"CONFIG", b"GET", b"dir"), b"*2\r\n$3\r\ndir\r\n$16\r\n/tmp/redis-files\r\n")
@@ -567,7 +582,7 @@ class TestSave(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
-        self.enterContext(mock.patch.dict(config.g_config, {b"dir": os.fsencode(self.dir), b"dbfilename": b"snap.rdb"}))
+        fresh_config(self, dir=os.fsencode(self.dir), dbfilename=b"snap.rdb")
         self.enterContext(mock.patch.object(rdb, "g_lastsave", 1000))
 
     def test_save_writes_the_file(self):
@@ -578,7 +593,7 @@ class TestSave(unittest.TestCase):
 
     def test_a_failed_save_replies_err_like_redis(self):
         # Redis logs the reason and sends the client only "-ERR"
-        config.g_config[b"dir"] = os.fsencode(os.path.join(self.dir, "missing"))
+        config.dir = os.fsencode(os.path.join(self.dir, "missing"))
         with mock.patch("builtins.print") as log:
             self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
         self.assertIn("Failed saving the DB", log.call_args.args[0])
@@ -594,7 +609,7 @@ class TestSave(unittest.TestCase):
         self.assertGreaterEqual(int(reply[1:-2]), before)
 
     def test_lastsave_is_unchanged_by_a_failed_save(self):
-        config.g_config[b"dir"] = os.fsencode(os.path.join(self.dir, "missing"))
+        config.dir = os.fsencode(os.path.join(self.dir, "missing"))
         with mock.patch("builtins.print"):
             run(b"SAVE")
         self.assertEqual(run(b"LASTSAVE"), b":1000\r\n")
@@ -614,7 +629,7 @@ class TestBgsave(unittest.TestCase):
 
     def setUp(self):
         # A trailing "/" on dir: the path must be joined like the one startup loads, not glued
-        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/data/", b"dbfilename": b"snap.rdb"}))
+        fresh_config(self, dir=b"/data/", dbfilename=b"snap.rdb")
         self.enterContext(mock.patch.object(rdb, "g_child_pid", None))
         self.fork = self.enterContext(mock.patch("pyredis.resp.commands.handlers.rdb_save_background", return_value=4242))
 
@@ -670,7 +685,7 @@ class TestChangeCounter(unittest.TestCase):
         self.enterContext(mock.patch.object(rdb, "g_dirty", 0))
         self.enterContext(mock.patch.object(rdb, "g_lastsave", 1000))
         tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(mock.patch.dict(config.g_config, {b"dir": os.fsencode(tmp), b"dbfilename": b"dump.rdb"}))
+        fresh_config(self, dir=os.fsencode(tmp), dbfilename=b"dump.rdb")
 
     def test_every_successful_set_counts_one(self):
         run(b"SET", b"a", b"1")
@@ -714,7 +729,7 @@ class TestChangeCounter(unittest.TestCase):
 
     def test_a_failed_save_keeps_it(self):
         run(b"SET", b"a", b"1")
-        config.g_config[b"dir"] = b"/nonexistent/dir"
+        config.dir = b"/nonexistent/dir"
         with mock.patch("builtins.print"):
             self.assertEqual(run(b"SAVE"), b"-ERR\r\n")
         self.assertEqual(rdb.rdb_changes(), 1)

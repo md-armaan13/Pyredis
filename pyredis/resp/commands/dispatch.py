@@ -13,9 +13,10 @@ from pyredis.resp.commands.table import COMMANDS
 
 
 def process_command(c: Client) -> None:
-    # Runs the request in c.argv, writing the reply through c.add_reply_*. An empty argv (a
-    # *0 request, or one the protocol framed but couldn't parse) gets no reply, as in Redis.
-    # A refusal, here or in the handler, is a CommandError: whatever the command had written
+    # Runs the request in c.argv; the reply goes through c.add_reply_*. An empty argv (a *0
+    # request, or one the protocol framed but couldn't parse) gets no reply, as in Redis.
+    # A refusal, here or in the handler, is a CommandError: it replaces anything already
+    # written, so a request always gets exactly one reply
     if not c.argv:
         return
     try:
@@ -37,4 +38,4 @@ def process_command(c: Client) -> None:
         command.handler(c)
     except CommandError as e:
         c.reply.clear()
-        c.add_reply_error(e.message)
+        c.add_reply_error(str(e))

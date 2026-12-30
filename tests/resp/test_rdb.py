@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest import mock
 
-from pyredis.resp import config, db, rdb as rdb_module
+from pyredis.resp import db, rdb as rdb_module
 from pyredis.resp.rdb import (
     RDBError,
     RdbEntry,
@@ -30,13 +30,14 @@ from pyredis.resp.rdb import (
     _write_length,
     _write_string,
     crc64,
-    parse_save_params,
     rdb_dump,
     rdb_load,
     rdb_parse,
     rdb_save,
 )
+from pyredis.resp.config import config
 from tests.helpers import ROOT, free_port
+from tests.resp.helpers import fresh_config
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 
@@ -1006,81 +1007,6 @@ class TestBackgroundSaveChanges(ForkTestCase):
         self.assertEqual(out["before_check"], 5)
 
 
-# Recorded from redis-server 8.4: --save <value>, then CONFIG GET save (None: it refused to
-# start with "Invalid save parameters")
-REDIS_SAVE_VALUES = {
-    "3600 1 300 100 60 10000": "3600 1 300 100 60 10000", "60 1": "60 1", "": "", "+60 01": "60 1",
-    "60 1 300 10": "60 1 300 10", "60 0": "60 0", "60  1": "60 1", "60 1 ": "60 1", " 60 1": "60 1",
-    "60\t1": "60 1", "   ": "", "3600": None, "abc 1": None, "0 1": None, "60 -1": None, "-1 1": None,
-    "1.5 1": None, "60 1x": None,
-}
-
-
-class TestSaveParams(unittest.TestCase):
-    """The save setting: "seconds changes" pairs, read like Redis's setConfigSaveOption."""
-
-    def setUp(self):
-        self.enterContext(mock.patch.dict(config.g_config))
-        self.enterContext(mock.patch.object(rdb_module, "g_save_params", list(rdb_module.g_save_params)))
-
-    def test_pairs(self):
-        self.assertEqual(parse_save_params("3600 1 300 100 60 10000"), [(3600, 1), (300, 100), (60, 10000)])
-        self.assertEqual(parse_save_params("60 0"), [(60, 0)])  # save every minute, changes or not
-
-    def test_empty_means_no_save_points(self):
-        self.assertEqual(parse_save_params(""), [])
-        self.assertEqual(parse_save_params("   "), [])
-
-    def test_matches_redis_for_every_recorded_value(self):
-        for value, expected in REDIS_SAVE_VALUES.items():
-            with self.subTest(value=value):
-                if expected is None:
-                    with self.assertRaisesRegex(ValueError, "Invalid save parameters"):
-                        rdb_module.rdb_set_save_params(value)
-                else:
-                    rdb_module.rdb_set_save_params(value)
-                    self.assertEqual(config.g_config[b"save"], expected.encode())
-
-    def test_integers_are_read_like_strtoll_not_like_int(self):
-        # int() takes these; Redis's config doesn't
-        for value in ["6_0 1", "\u0666\u0660 1", "60 \uff11", "0x10 1", "60 1e3", "60 1.0"]:
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    parse_save_params(value)
-
-    def test_signs_and_leading_zeros_are_fine(self):
-        # string2ll, the rule for data (_parse_int), would refuse these; strtoll doesn't
-        self.assertEqual(parse_save_params("+60 01 0300 +0"), [(60, 1), (300, 0)])
-
-    def test_limits(self):
-        self.assertEqual(parse_save_params("1 0"), [(1, 0)])
-        for value in ["0 0", "-0 1", "1 -1"]:
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    parse_save_params(value)
-
-    def test_the_setter_updates_the_pairs_and_config_get_together(self):
-        rdb_module.rdb_set_save_params("+60 01 300 10")
-        self.assertEqual(rdb_module.rdb_save_params(), [(60, 1), (300, 10)])
-        self.assertEqual(config.g_config[b"save"], b"60 1 300 10")
-        rdb_module.rdb_set_save_params("")
-        self.assertEqual((rdb_module.rdb_save_params(), config.g_config[b"save"]), ([], b""))
-
-    def test_an_invalid_value_changes_nothing(self):
-        rdb_module.rdb_set_save_params("60 1")
-        with self.assertRaises(ValueError):
-            rdb_module.rdb_set_save_params("300 10 3600")
-        self.assertEqual((rdb_module.rdb_save_params(), config.g_config[b"save"]), ([(60, 1)], b"60 1"))
-
-    def test_the_default_is_redis_default(self):
-        # A fresh interpreter: the values before anything has set them
-        r = subprocess.run(
-            [sys.executable, "-c", "from pyredis.resp import config, rdb; print(config.g_config[b'save'], rdb.rdb_save_params())"],
-            cwd=ROOT, capture_output=True, text=True, check=True, env={**os.environ, "PYTHONPATH": ROOT},
-        )
-        self.assertEqual(r.stdout.strip(), "b'3600 1 300 100 60 10000' [(3600, 1), (300, 100), (60, 10000)]")
-
-
 class TestCron(unittest.TestCase):
     """rdb_cron starts a BGSAVE when a save point is reached, by Redis's serverCron test:
     changes >= c and now - lastsave > s (whole seconds); after a failed save, also
@@ -1093,9 +1019,9 @@ class TestCron(unittest.TestCase):
         self.now = float(self.LASTSAVE)
         self.enterContext(mock.patch("pyredis.resp.rdb._unix_now", side_effect=lambda: self.now))
         for name, value in (("g_lastsave", self.LASTSAVE), ("g_dirty", 0), ("g_child_pid", None),
-                            ("g_lastbgsave_ok", True), ("g_lastbgsave_try", 0), ("g_save_params", [(1, 1)])):
+                            ("g_lastbgsave_ok", True), ("g_lastbgsave_try", 0)):
             self.enterContext(mock.patch.object(rdb_module, name, value))
-        self.enterContext(mock.patch.dict(config.g_config, {b"dir": b"/data", b"dbfilename": b"dump.rdb"}))
+        fresh_config(self, dir=b"/data", dbfilename=b"dump.rdb", save_params=[(1, 1)])
         self.fork = self.enterContext(mock.patch.object(rdb_module, "rdb_save_background", return_value=4242))
         self.log = self.enterContext(mock.patch("builtins.print"))
 
@@ -1112,32 +1038,32 @@ class TestCron(unittest.TestCase):
         self.assertEqual(self.log.call_args.args[0], "1 changes in 1 seconds. Saving...")
 
     def test_not_enough_changes(self):
-        rdb_module.g_save_params = [(1, 3)]
+        config.save_params = [(1, 3)]
         rdb_module.g_dirty = 2
         self.assertFalse(self.cron_at(100))
         rdb_module.g_dirty = 3
         self.assertTrue(self.cron_at(100))
 
     def test_zero_changes_saves_even_with_nothing_changed(self):
-        rdb_module.g_save_params = [(60, 0)]
+        config.save_params = [(60, 0)]
         self.assertFalse(self.cron_at(60))
         self.assertTrue(self.cron_at(61))
 
     def test_no_save_points(self):
-        rdb_module.g_save_params = []
+        config.save_params = []
         rdb_module.g_dirty = 10**6
         self.assertFalse(self.cron_at(10**6))
         self.assertIsNone(rdb_module.rdb_next_cron_ms())
 
     def test_redis_defaults(self):
-        rdb_module.g_save_params = [(3600, 1), (300, 100), (60, 10000)]
+        config.save_params = [(3600, 1), (300, 100), (60, 10000)]
         rdb_module.g_dirty = 150
         self.assertFalse(self.cron_at(300))
         self.assertTrue(self.cron_at(301))
         self.assertEqual(self.log.call_args.args[0], "100 changes in 300 seconds. Saving...")
 
     def test_only_one_save_even_if_several_points_are_reached(self):
-        rdb_module.g_save_params = [(1, 1), (2, 1)]
+        config.save_params = [(1, 1), (2, 1)]
         rdb_module.g_dirty = 5
         self.assertTrue(self.cron_at(10))
         self.assertEqual(self.fork.call_count, 1)

@@ -14,6 +14,7 @@ from unittest import mock
 from pyredis.resp import db, networking, rdb
 from pyredis.resp.client import Client
 from pyredis.resp.commands.table import COMMANDS
+from pyredis.resp.config import config
 from pyredis.resp.networking import (
     CHILD_CHECK_INTERVAL_MS,
     MAX_POLL_TIMEOUT_MS,
@@ -44,7 +45,7 @@ class FakeClockTestCase(unittest.TestCase):
         db.g_heap.clear()
         # These tests are about TTL deadlines: no save points (and no pending changes left by
         # other tests' SETs) that could fall due and wake the loop
-        self.enterContext(mock.patch.object(rdb, "g_save_params", []))
+        self.enterContext(mock.patch.object(config, "save_params", []))
         self.enterContext(mock.patch.object(rdb, "g_dirty", 0))
         self.now = self.NOW
         for target in ("pyredis.resp.db.now_ms", "pyredis.resp.networking.now_ms"):
@@ -125,7 +126,7 @@ class TestNextTimeoutWithSavePoints(FakeClockTestCase):
         self.enterContext(mock.patch.object(rdb, "g_lastsave", 1_800_000_000))
         self.enterContext(mock.patch.object(rdb, "g_lastbgsave_ok", True))
         self.enterContext(mock.patch.object(rdb, "g_child_pid", None))
-        rdb.g_save_params = [(60, 1), (5, 100)]
+        config.save_params = [(60, 1), (5, 100)]
 
     def test_not_enough_changes_means_no_wake_up(self):
         self.assertEqual(next_timeout_ms(), -1)

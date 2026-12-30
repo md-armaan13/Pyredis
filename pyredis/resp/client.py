@@ -1,10 +1,6 @@
-"""A connected client, as Redis's client struct (server.h): its socket and buffers, the request
-being run, and that request's reply.
-
-Every command handler gets one argument, the client, as Redis's xxxCommand(client *c) does: the
-request is c.argv, and the add_reply_* methods (Redis's addReply* in networking.c) write the
-answer. A leaf module (it imports only protocol.py), so anything can import it at run time.
-"""
+"""A connected client (Redis's client struct): its socket and buffers, the request being run
+(argv) and its reply. Every command handler takes the client as its one argument, and answers
+with the add_reply_* methods (Redis's addReply*). Imports only protocol.py."""
 
 import socket
 
