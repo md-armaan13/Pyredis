@@ -3,8 +3,10 @@ master's answers. The state it works on is in server_state (state.py)."""
 
 import socket
 
+from pyredis.resp.client import REPL_WAIT_BGSAVE_END, REPL_WAIT_BGSAVE_START
 from pyredis.resp.config import config_int
 from pyredis.resp.protocol import _encode_array, _encode_bulk
+from pyredis.resp.rdb import RDBError, rdb_child_running, rdb_path, rdb_save_background
 from pyredis.resp.state import server_state
 
 REPL_TIMEOUT_S = 60
@@ -75,7 +77,9 @@ def _send_and_read(conn, *args) -> bytes:
 def replication_connect(listening_port: int) -> socket.socket | None:
     if server_state.master_host is None:
         return None
-    print(f"Connecting to master {server_state.master_host}:{server_state.master_port}...")
+    print(
+        f"Connecting to master {server_state.master_host}:{server_state.master_port}..."
+    )
 
     conn = None  # so a failure before the connection exists has nothing to close
     try:
@@ -112,7 +116,10 @@ def replication_connect(listening_port: int) -> socket.socket | None:
                 else None
             )
             if len(parts) == 3 and len(parts[1]) == 40 and offset is not None:
-                server_state.master_replid, server_state.master_repl_offset = parts[1].decode(), offset
+                server_state.master_replid, server_state.master_repl_offset = (
+                    parts[1].decode(),
+                    offset,
+                )
                 print(
                     f"Full resync from master: {server_state.master_replid}:{server_state.master_repl_offset}"
                 )
@@ -156,3 +163,30 @@ def replication_try_partial(replid: bytes, offset: int) -> bool:
     # The backlog check goes here (first_byte_offset <= offset <= first_byte_offset +
     # histlen). Pyredis has no backlog yet, so nothing can be resent from offset
     return False
+
+
+def replication_start_pending_fork() -> None:
+    """Start a fork that will be used to save the RDB file for a partial resync."""
+
+    if rdb_child_running():
+        return
+
+    replicas = [
+        conn
+        for conn in server_state.replicas
+        if conn.repl_state == REPL_WAIT_BGSAVE_START
+    ]
+
+    if len(replicas) == 0:
+        return
+
+    print("Starting BGSAVE for SYNC with target: disk")
+
+    try:
+        rdb_save_background(rdb_path())
+    except RDBError as e:
+        print(f"BGSAVE failed: {e}")
+        return
+
+    for conn in replicas:
+        conn.repl_state = REPL_WAIT_BGSAVE_END

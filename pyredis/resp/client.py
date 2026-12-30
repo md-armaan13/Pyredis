@@ -18,6 +18,11 @@ STATE_READ = 0
 STATE_WRITE = 1
 STATE_DELETE = 2
 
+REPL_WAIT_BGSAVE_START = 1
+REPL_WAIT_BGSAVE_END = 2
+REPL_SEND_BULK = 3
+REPL_ONLINE = 4
+
 
 class Client:
     def __init__(self, con_socket: socket.socket):
@@ -30,9 +35,9 @@ class Client:
         self.argv: list[bytes] = []
         self.reply = bytearray()
         # Replication: what a replica tells its master about itself (REPLCONF, PSYNC)
-        self.is_replica = False
         self.listening_port: int | None = None
         self.ack_offset = 0
+        self.repl_state: int | None = None
 
     def add_reply_simple(self, s: bytes) -> None:
         """+<s>: only for words the server chooses (addReplyStatus)."""

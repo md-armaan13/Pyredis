@@ -5,7 +5,7 @@ a request by raising CommandError (errors.py), never by writing an error reply i
 
 import os
 
-from pyredis.resp.client import Client
+from pyredis.resp.client import REPL_WAIT_BGSAVE_START, Client
 from pyredis.resp.commands.errors import (
     BGSAVE_IN_PROGRESS,
     CommandError,
@@ -21,7 +21,6 @@ from pyredis.resp.db import db_get, db_keys, db_set
 from pyredis.resp.rdb import (
     RDBError,
     rdb_child_running,
-    rdb_dump,
     rdb_path,
     rdb_save,
     rdb_save_background,
@@ -205,6 +204,10 @@ def _psync(c: Client) -> None:
     # PSYNC replid offset [...]: words after the offset are ignored, as in Redis. Like
     # syncCommand, try to continue the replica's history first, else a full resync
     print("Replica asks for synchronization")
+    if c in server_state.replicas:
+        print("client is already the replica")
+        return
+
     replid = c.argv[1]
     repl_offset = _parse_int(c.argv[2])
     if repl_offset is None:
@@ -216,5 +219,6 @@ def _psync(c: Client) -> None:
         # Later: the backlog's bytes from repl_offset on follow here
     else:
         c.add_reply_simple(replication_fullresync_reply())
-        dump_data = rdb_dump()
-        c.add_reply_rdb(dump_data)
+
+        c.repl_state = REPL_WAIT_BGSAVE_START
+        server_state.replicas.append(c)

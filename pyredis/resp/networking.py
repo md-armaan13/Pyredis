@@ -11,6 +11,7 @@ from pyredis.resp.rdb import (
     rdb_cron,
     rdb_next_cron_ms,
 )
+from pyredis.resp.replication import replication_start_pending_fork
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
@@ -39,7 +40,9 @@ def next_timeout_ms() -> int:
     return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 
-def close_conn(conn: Client, poller: select.poll, connections: dict[int, Client]) -> None:
+def close_conn(
+    conn: Client, poller: select.poll, connections: dict[int, Client]
+) -> None:
     poller.unregister(conn.fd)
     conn.con_socket.close()
     del connections[conn.fd]
@@ -189,6 +192,7 @@ def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
     now = now_ms()
     process_key_deletion(now)
     rdb_check_child()
+    replication_start_pending_fork()
     rdb_cron()  # after the check: a save that just finished frees the way for the next
 
 

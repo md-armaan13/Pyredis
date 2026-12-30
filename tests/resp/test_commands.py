@@ -847,8 +847,9 @@ class TestPsync(unittest.TestCase):
     FILE = b"REDIS0012 stand-in for the file"
 
     def setUp(self):
-        self.enterContext(mock.patch.object(server_state, "master_replid", self.REPLID))
-        self.enterContext(mock.patch.object(server_state, "master_repl_offset", 0))
+        # A fresh server_state: a PSYNC makes its client a replica in server_state.replicas,
+        # and one left there would make a later test's timer fork a real save
+        fresh_server_state(self, master_replid=self.REPLID, master_repl_offset=0)
         self.enterContext(mock.patch("pyredis.resp.commands.handlers.rdb_dump", return_value=self.FILE))
         self.log = self.enterContext(mock.patch("builtins.print"))
 
@@ -908,6 +909,7 @@ class TestPsyncRdbFile(unittest.TestCase):
         db.g_heap.clear()
         self.addCleanup(db.g_map.clear)
         self.addCleanup(db.g_heap.clear)
+        fresh_server_state(self)  # no replica left behind for a later test's timer
         self.enterContext(mock.patch("builtins.print"))
 
     def split(self, reply: bytes) -> tuple[bytes, bytes, bytes]:

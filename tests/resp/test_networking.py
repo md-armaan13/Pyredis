@@ -24,7 +24,7 @@ from pyredis.resp.networking import (
 )
 from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port, wait_for_port
-from tests.resp.helpers import resp_server_thread
+from tests.resp.helpers import fresh_server_state, resp_server_thread
 
 
 def tcp_pair() -> tuple[socket.socket, socket.socket]:
@@ -43,10 +43,9 @@ class FakeClockTestCase(unittest.TestCase):
     def setUp(self):
         db.g_map.clear()
         db.g_heap.clear()
-        # These tests are about TTL deadlines: no save points (and no pending changes left by
-        # other tests' SETs) that could fall due and wake the loop
-        self.enterContext(mock.patch.object(server_state, "save_params", []))
-        self.enterContext(mock.patch.object(server_state, "dirty", 0))
+        # These tests are about TTL deadlines: a fresh server_state with no save points, no
+        # pending changes and no replicas left by other tests that could make the timers act
+        fresh_server_state(self, save_params=[])
         self.now = self.NOW
         for target in ("pyredis.resp.db.now_ms", "pyredis.resp.networking.now_ms"):
             patcher = mock.patch(target, side_effect=lambda: self.now)

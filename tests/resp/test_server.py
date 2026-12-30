@@ -51,7 +51,11 @@ def recv_line(sock: socket.socket, timeout: float = 3.0) -> bytes:
 class RespServerTestCase(unittest.TestCase):
     def setUp(self):
         self.port = free_port()
-        self.proc = launch("--port", str(self.port))  # no --protocol: RESP is the default
+        # Its own --dir, so nothing it saves (a SAVE, a save point, a replica's full resync)
+        # lands in the repo, and no file there is loaded at startup
+        self.server_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.server_dir, True)
+        self.proc = launch("--port", str(self.port), "--dir", self.server_dir)  # no --protocol: RESP is the default
         self.addCleanup(self.stop_server)
         wait_for_port(self.proc, self.port)
 
