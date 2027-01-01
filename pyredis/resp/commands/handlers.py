@@ -188,7 +188,7 @@ def _replconf(c: Client) -> None:
     for i in range(1, len(c.argv), 2):
         word, value = c.argv[i], c.argv[i + 1]
         name = word.lower()
-        if name not in (b"capa", b"listening-port", b"ack"):
+        if name not in (b"capa", b"listening-port", b"ack", b"getack"):
             raise CommandError(unrecognized_replconf_option(word))
         if name == b"listening-port":
             value = int_arg(value)
@@ -198,6 +198,15 @@ def _replconf(c: Client) -> None:
         elif name == b"ack":
             # A replica's progress report, sent once a second. Never answered: the replica
             # reads whatever comes back on this connection as part of the stream
+            return
+        elif name == b"getack":
+            if not c.is_master:
+                raise CommandError("ERR GETACK is only valid for master connections")
+            c.add_reply_array_len(3)
+            c.add_reply_bulk(b"REPLCONF")
+            c.add_reply_bulk(b"ACK")
+            c.add_reply_bulk(b"%d" % server_state.master_repl_offset)
+            c.force_reply = True
             return
         else:
             raise CommandError(unrecognized_replconf_option(word))

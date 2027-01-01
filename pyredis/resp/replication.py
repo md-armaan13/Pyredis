@@ -141,7 +141,7 @@ def replication_connect(listening_port: int) -> socket.socket | None:
                 if len(parts) == 3
                 else None
             )
-            if len(parts) == 3 and len(parts[1]) == 40 and offset is not None:
+            if len(parts) == 3 and len(parts[1]) == 40 and parsed_offset is not None:
                 replid, offset = (
                     parts[1].decode(),
                     parsed_offset,

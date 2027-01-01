@@ -105,7 +105,7 @@ class TestRunServerStoresConfig(unittest.TestCase):
         seen = {}
         self.enterContext(mock.patch("pyredis.resp.server.load_rdb_file", return_value=0))
         with mock.patch("pyredis.resp.server.run_event_loop") as loop, mock.patch("builtins.print"):
-            loop.side_effect = lambda server_socket: seen.update(shown_settings())
+            loop.side_effect = lambda server_socket, master_sock=None: seen.update(shown_settings())
             run_server(port=free_port(), **kwargs)
         loop.call_args.args[0].close()
         return seen

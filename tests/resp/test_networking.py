@@ -394,6 +394,122 @@ class TestCloseConn(unittest.TestCase):
         self.assertEqual(connections, {})
 
 
+class TestTheMasterLink(unittest.TestCase):
+    """Stage YG4, lesson 2: on a replica, the socket to its master joins the event loop as a
+    Client marked is_master (Redis's CLIENT_MASTER). Its commands run like anyone's; their
+    replies are dropped, because a replica never answers its master."""
+
+    def setUp(self):
+        fresh_server_state(self)
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+        self.enterContext(mock.patch("builtins.print"))
+        self.master_end, self.replica_end = tcp_pair()
+        self.addCleanup(self.master_end.close)
+        self.addCleanup(self.replica_end.close)
+        self.poller, self.connections = select.poll(), {}
+        self.link = networking.add_master_link(self.replica_end, self.poller, self.connections)
+
+    def test_it_joins_the_loop_as_the_master_link(self):
+        self.assertTrue(self.link.is_master)
+        self.assertEqual(self.connections, {self.link.fd: self.link})
+        self.assertFalse(self.replica_end.getblocking(), "the loop reads until BlockingIOError")
+        self.assertEqual(self.link.state, STATE_READ)
+
+    def test_its_commands_are_applied_without_replies(self):
+        self.link.rbuf += b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n"
+        networking.process_read_buffer(self.link)
+        self.assertEqual(db.db_get(b"foo"), b"1")
+        self.assertEqual((bytes(self.link.wbuf), self.link.state), (b"", STATE_READ))
+
+    def test_several_commands_in_one_segment(self):
+        self.link.rbuf += b"".join(b"*3\r\n$3\r\nSET\r\n$3\r\n%s\r\n$1\r\n%s\r\n" % kv
+                                   for kv in [(b"foo", b"1"), (b"bar", b"2"), (b"baz", b"3")])
+        networking.process_read_buffer(self.link)
+        self.assertEqual([db.db_get(k) for k in (b"foo", b"bar", b"baz")], [b"1", b"2", b"3"])
+        self.assertEqual(bytes(self.link.rbuf), b"")
+
+    def test_not_even_an_error_is_sent_back(self):
+        self.link.rbuf += b"*1\r\n$6\r\nNOSUCH\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
+        networking.process_read_buffer(self.link)
+        self.assertEqual(bytes(self.link.wbuf), b"")
+
+    def test_through_the_loop_nothing_reaches_the_master(self):
+        self.master_end.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n*1\r\n$4\r\nPING\r\n")
+        for fd, event in self.poller.poll(1000):
+            networking.connection_io(self.connections[fd], event, self.poller, self.connections)
+        self.assertEqual(db.db_get(b"k"), b"v")
+        self.master_end.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            self.master_end.recv(10)
+
+    GETACK = b"*3\r\n$8\r\nreplconf\r\n$6\r\ngetack\r\n$1\r\n*\r\n"  # 37 bytes, as the tester sends it
+
+    @staticmethod
+    def ack(offset: int) -> bytes:
+        return b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$%d\r\n%d\r\n" % (len(str(offset)), offset)
+
+    def feed(self, data: bytes) -> bytes:
+        # What the replica sends back to its master for these bytes
+        self.link.wbuf.clear()
+        self.link.rbuf += data
+        networking.process_read_buffer(self.link)
+        return bytes(self.link.wbuf)
+
+    def test_getack_is_answered_even_on_the_master_link(self):
+        # Stage XV6: the one reply a replica sends (Redis's CLIENT_MASTER_FORCE_REPLY)
+        self.assertEqual(self.feed(self.GETACK), self.ack(0))
+
+    def test_the_offset_counts_what_came_before_the_getack(self):
+        # Stage YD3, the tester's own numbers
+        ping = b"*1\r\n$4\r\nPING\r\n"
+        set_foo = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n"
+        set_bar = b"*3\r\n$3\r\nSET\r\n$3\r\nbar\r\n$1\r\n2\r\n"
+        self.assertEqual(self.feed(self.GETACK), self.ack(0))
+        self.assertEqual(self.feed(ping + self.GETACK), self.ack(51))
+        self.assertEqual(self.feed(set_foo + set_bar + self.GETACK), self.ack(146))
+        self.assertEqual(server_state.master_repl_offset, 146 + 37, "the last GETACK counts once answered")
+
+    def test_only_the_getack_is_answered(self):
+        # The forced reply is for that one command: a PING after it is silent again
+        self.assertEqual(self.feed(self.GETACK + b"*1\r\n$4\r\nPING\r\n"), self.ack(0))
+        self.assertFalse(self.link.force_reply)
+
+    def test_refused_commands_count_too(self):
+        # Bytes processed, not bytes applied
+        refused = b"*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$9\r\nBADOPTION\r\n"  # 42
+        unknown = b"*1\r\n$6\r\nNOSUCH\r\n"  # 16
+        self.assertEqual(self.feed(refused + unknown + self.GETACK), self.ack(58))
+
+    def test_the_offset_starts_where_fullresync_said(self):
+        server_state.master_repl_offset = 1000
+        self.assertEqual(self.feed(self.GETACK), self.ack(1000))
+
+    def test_an_ordinary_clients_commands_do_not_move_it(self):
+        _, server = tcp_pair()
+        self.addCleanup(server.close)
+        c = Client(server)
+        c.rbuf += b"*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$1\r\n1\r\n"
+        networking.process_read_buffer(c)
+        self.assertEqual(server_state.master_repl_offset, 0)
+
+    def test_losing_it_is_noted(self):
+        server_state.master_sock = self.replica_end
+        networking.close_conn(self.link, self.poller, self.connections)
+        self.assertIsNone(server_state.master_sock)
+        self.assertEqual(self.connections, {})
+
+    def test_an_ordinary_client_still_gets_its_reply(self):
+        _, server = tcp_pair()
+        self.addCleanup(server.close)
+        c = Client(server)
+        c.rbuf += b"*1\r\n$4\r\nPING\r\n"
+        networking.process_read_buffer(c)
+        self.assertEqual(bytes(c.wbuf), b"+PONG\r\n")
+
+
 class TestEachRequestKnowsItsClient(unittest.TestCase):
     def test_pipelined_requests_from_two_clients_reach_their_handlers_with_their_own_client(self):
         # The read loop passes its Client down, as Redis passes client *c to every command

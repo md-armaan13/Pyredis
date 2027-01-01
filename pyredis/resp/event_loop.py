@@ -4,13 +4,16 @@ import socket
 from pyredis.resp.client import Client
 from pyredis.resp.networking import (
     accept_new_connection,
+    add_master_link,
     connection_io,
     next_timeout_ms,
     process_timers,
 )
 
 
-def run_event_loop(server_socket: socket.socket):
+def run_event_loop(
+    server_socket: socket.socket, master_sock: socket.socket | None = None
+):
 
     poller = select.poll()
 
@@ -19,7 +22,8 @@ def run_event_loop(server_socket: socket.socket):
 
     # Connection dictionary to keep track of active connections
     connections: dict[int, Client] = {}
-
+    if master_sock is not None:
+        add_master_link(master_sock, poller, connections)
     while True:
         # Polling for events
         events = poller.poll(next_timeout_ms())

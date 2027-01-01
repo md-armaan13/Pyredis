@@ -46,10 +46,10 @@ def resp_server_thread(test, **kwargs) -> socket.socket:
             raise _StopServer
         real_timers(poller, connections)
 
-    def run_event_loop(server_socket):
+    def run_event_loop(server_socket, master_sock=None):
         with server_socket:
             try:
-                real_loop(server_socket)
+                real_loop(server_socket, master_sock)
             except _StopServer:
                 pass
 

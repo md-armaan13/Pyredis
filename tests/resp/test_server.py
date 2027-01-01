@@ -851,6 +851,103 @@ class TestReplicationStage5Ping(unittest.TestCase):
         self.assertIn(b"role:slave", read_resp(s))
 
 
+class TestReplicationStage13ReplicaAppliesTheStream(unittest.TestCase):
+    """Replication, stage YG4: the tester plays the master. After the handshake it sends the
+    empty RDB file, then SET foo 1, SET bar 2, SET baz 3 (maybe all in one segment); then it
+    GETs them from the replica as an ordinary client. The replica never replies to its master."""
+
+    EMPTY_RDB = bytes.fromhex(
+        "524544495330303131fa0972656469732d76657205372e322e30fa0a72656469732d62697473c040fa0563"
+        "74696d65c26d08bc65fa08757365642d6d656dc2b0c41000fa08616f662d62617365c000fff06e3bfec0ff5aa2")
+
+    def setUp(self):
+        self.master = socket.socket()
+        self.master.bind(("127.0.0.1", 0))
+        self.master.listen(1)
+        self.master.settimeout(10)
+        self.addCleanup(self.master.close)
+        self.port = free_port()
+        proc = launch("--port", str(self.port), "--dir", tempfile.mkdtemp(),
+                      "--replicaof", f"127.0.0.1 {self.master.getsockname()[1]}")
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.communicate(timeout=5)))
+        self.proc = proc
+
+    def handshake(self, after_fullresync: bytes) -> socket.socket:
+        conn, _ = self.master.accept()
+        self.addCleanup(conn.close)
+        conn.settimeout(5)
+        buf = b""
+        for reply in (b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + b"8" * 40 + b" 0\r\n" + after_fullresync):
+            while (parsed := self.parse(buf)) is None:
+                buf += conn.recv(1024)
+            buf = buf[parsed:]
+            conn.sendall(reply)
+        return conn
+
+    @staticmethod
+    def parse(buf: bytes) -> int | None:
+        from pyredis.resp.protocol import try_parse
+        result = try_parse(bytearray(buf))
+        return None if result is None else result[1]
+
+    def get(self, key: bytes) -> bytes:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(s.close)
+        s.sendall(resp_cmd(b"GET", key))
+        return read_resp(s)
+
+    def test_like_the_tester_all_in_one_segment(self):
+        stream = resp_cmd(b"SET", b"foo", b"1") + resp_cmd(b"SET", b"bar", b"2") + resp_cmd(b"SET", b"baz", b"3")
+        conn = self.handshake(b"$88\r\n" + self.EMPTY_RDB + stream)
+        wait_for_port(self.proc, self.port)
+        deadline = time.time() + 5
+        while self.get(b"baz") != b"$1\r\n3\r\n" and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([self.get(k) for k in (b"foo", b"bar", b"baz")], [b"$1\r\n1\r\n", b"$1\r\n2\r\n", b"$1\r\n3\r\n"])
+        conn.settimeout(0.5)
+        with self.assertRaises(socket.timeout):
+            conn.recv(10)  # not a single +OK back to the master
+
+    def test_commands_sent_later_are_applied_too(self):
+        conn = self.handshake(b"$88\r\n" + self.EMPTY_RDB)
+        wait_for_port(self.proc, self.port)
+        conn.sendall(resp_cmd(b"SET", b"later", b"yes"))
+        deadline = time.time() + 5
+        while self.get(b"later") != b"$3\r\nyes\r\n" and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.get(b"later"), b"$3\r\nyes\r\n")
+
+
+class TestReplicationStage14And15Acks(unittest.TestCase):
+    """Replication, stages XV6 and YD3: the master (the tester) sends REPLCONF GETACK *, and the
+    replica answers REPLCONF ACK <offset>: the bytes of every command it processed from the
+    master before that GETACK. Nothing else is ever answered."""
+
+    setUp = TestReplicationStage13ReplicaAppliesTheStream.setUp
+    handshake = TestReplicationStage13ReplicaAppliesTheStream.handshake
+    parse = staticmethod(TestReplicationStage13ReplicaAppliesTheStream.parse)
+    EMPTY_RDB = TestReplicationStage13ReplicaAppliesTheStream.EMPTY_RDB
+
+    def ack(self, offset: int) -> bytes:
+        return resp_cmd(b"REPLCONF", b"ACK", str(offset).encode())
+
+    def test_ack_0_like_the_tester(self):
+        conn = self.handshake(b"$88\r\n" + self.EMPTY_RDB)
+        conn.sendall(resp_cmd(b"replconf", b"getack", b"*"))
+        self.assertEqual(recv_exact(conn, len(self.ack(0))), self.ack(0))
+
+    def test_offsets_like_the_tester(self):
+        conn = self.handshake(b"$88\r\n" + self.EMPTY_RDB)
+        getack = resp_cmd(b"REPLCONF", b"GETACK", b"*")
+        for sent, offset in [(getack, 0), (resp_cmd(b"PING") + getack, 51),
+                             (resp_cmd(b"SET", b"foo", b"1") + resp_cmd(b"SET", b"bar", b"2") + getack, 146)]:
+            conn.sendall(sent)
+            self.assertEqual(recv_exact(conn, len(self.ack(offset))), self.ack(offset))
+        conn.settimeout(0.5)
+        with self.assertRaises(socket.timeout):
+            conn.recv(10)  # nothing for the PING or the SETs
+
+
 class TestReplicationStage8Replconf(RespServerTestCase):
     """Replication, stage FJ0: Pyredis as the master. The tester plays a replica: PING, then
     REPLCONF listening-port <PORT>, then REPLCONF capa psync2, expecting +PONG, +OK, +OK."""

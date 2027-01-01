@@ -45,6 +45,16 @@ def next_timeout_ms() -> int:
     return min(timeout, MAX_POLL_TIMEOUT_MS)
 
 
+def add_master_link(sock, poller, connections) -> Client:
+    """Add a connection to the master, for replication. Returns the Client object."""
+    sock.setblocking(False)
+    conn = Client(sock)
+    conn.is_master = True  # Mark this connection as the master link
+    connections[conn.fd] = conn
+    poller.register(conn.fd, select.POLLIN)
+    return conn
+
+
 def close_conn(
     conn: Client, poller: select.poll, connections: dict[int, Client]
 ) -> None:
@@ -55,6 +65,9 @@ def close_conn(
             conn.repl_file.close()
             conn.repl_file = None
 
+    if conn.is_master:
+        print("Connection with master lost")
+        server_state.master_sock = None
     poller.unregister(conn.fd)
     conn.con_socket.close()
     del connections[conn.fd]
@@ -179,7 +192,11 @@ def process_read_buffer(conn: Client):
             conn.add_reply_error("ERR internal error")
 
         del conn.rbuf[:consumed]  # Remove processed data from rbuf
-        conn.wbuf.extend(conn.reply)
+        if not conn.is_master or conn.force_reply:
+            conn.wbuf.extend(conn.reply)
+        conn.force_reply = False
+        if conn.is_master:
+            server_state.master_repl_offset += consumed
         conn.reply.clear()
 
     # All replies for this batch are buffered, switch to write if there is anything to send

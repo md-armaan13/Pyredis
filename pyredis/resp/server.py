@@ -60,4 +60,4 @@ def run_server(
         raise SystemExit(1) from e
 
     print(f"Server listening on {host}:{port}")
-    run_event_loop(server_socket)
+    run_event_loop(server_socket, conn)

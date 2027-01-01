@@ -26,6 +26,8 @@ REPL_ONLINE = 4
 class Client:
     def __init__(self, con_socket: socket.socket):
         self.con_socket = con_socket
+        self.is_master = False
+        self.force_reply = False
         self.fd = con_socket.fileno()
         self.state = STATE_READ
         self.rbuf = bytearray()

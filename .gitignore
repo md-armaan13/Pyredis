@@ -7,6 +7,7 @@ CLAUDE.md
 venv/
 env/
 *.pdf
+docs/
 *.rdb
 # Tool caches
 .pytest_cache/
