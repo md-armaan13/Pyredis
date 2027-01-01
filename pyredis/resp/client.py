@@ -38,9 +38,14 @@ class Client:
         # Replication: what a replica tells its master about itself (REPLCONF, PSYNC)
         self.listening_port: int | None = None
         self.ack_offset = 0
+        self.woff = 0  # write offset
         self.repl_state: int | None = None
         self.repl_file = None
         self.repl_pending = bytearray()
+
+        self.blocked = False
+        self.wait_numreplicas = 0
+        self.wait_deadline: int | None = None
 
     def add_reply_simple(self, s: bytes) -> None:
         """+<s>: only for words the server chooses (addReplyStatus)."""

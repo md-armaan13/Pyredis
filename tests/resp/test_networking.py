@@ -31,7 +31,7 @@ from pyredis.resp.networking import (
     next_timeout_ms,
     process_timers,
 )
-from pyredis.resp.state import server_state
+from pyredis.resp.state import ServerState, server_state
 from tests.helpers import ROOT, free_port, wait_for_port
 from tests.resp.helpers import fresh_server_state, resp_server_thread
 
@@ -297,6 +297,159 @@ class TestProcessTimers(FakeClockTestCase):
         process_timers(select.poll(), connections)
         self.assertEqual(connections, {conn.fd: conn})
         self.assertNotEqual(server.fileno(), -1, "the idle connection's socket was closed")
+
+
+def resp_cmd(*words: bytes) -> bytes:
+    return b"*%d\r\n" % len(words) + b"".join(b"$%d\r\n%s\r\n" % (len(w), w) for w in words)
+
+
+class TestWaitBlocking(FakeClockTestCase):
+    """WAIT step 4 (stage NA2). A WAIT not yet satisfied parks its client with no reply (Redis's
+    blockForReplication); at the end of the pass the master sends REPLCONF GETACK * once; each
+    pass, a waiting client is released when enough replicas have acked its last write, or at its
+    deadline, with the count at that moment (processClientsWaitingReplicas). Timeout 0: no
+    deadline. A parked client runs none of its pipelined requests until it is answered."""
+
+    GETACK = resp_cmd(b"REPLCONF", b"GETACK", b"*")
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("pyredis.resp.commands.handlers.now_ms", side_effect=lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.poller = select.poll()
+        self.replica = self.conn()
+        self.replica.repl_state = REPL_ONLINE
+        server_state.replicas.append(self.replica)
+
+    def conn(self) -> Client:
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        c = Client(server)
+        self.poller.register(c.fd, select.POLLIN)
+        return c
+
+    def send(self, c: Client, *requests: tuple[bytes, ...]) -> None:
+        # As if the bytes had just arrived: run them the way the event loop does
+        c.rbuf += b"".join(resp_cmd(*r) for r in requests)
+        networking.process_read_buffer(c)
+
+    def sent(self, c: Client) -> bytes:
+        out = bytes(c.wbuf)
+        c.wbuf.clear()
+        return out
+
+    def ack(self, offset: int) -> None:
+        self.send(self.replica, (b"REPLCONF", b"ACK", b"%d" % offset))
+
+    def parked(self, timeout: bytes = b"500") -> Client:
+        # A client whose SET foo 123 (31 bytes of stream) no replica has acked, then WAIT 1
+        c = self.conn()
+        self.send(c, (b"SET", b"foo", b"123"), (b"WAIT", b"1", timeout))
+        self.assertEqual(self.sent(c), b"+OK\r\n")
+        return c
+
+    def test_a_write_not_yet_acked_parks_the_client_with_no_reply(self):
+        c = self.parked()
+        self.assertTrue(c.blocked)
+        self.assertEqual(server_state.waiting_clients, [c])
+        self.assertTrue(server_state.get_ack_pending)
+
+    def test_enough_acks_already_means_no_parking_and_no_getack(self):
+        c = self.conn()
+        self.send(c, (b"WAIT", b"1", b"500"))  # no writes: woff 0, and the replica is at 0
+        self.assertEqual(self.sent(c), b":1\r\n")
+        self.assertEqual((server_state.waiting_clients, server_state.get_ack_pending), ([], False))
+
+    def test_one_getack_per_pass_however_many_clients_wait(self):
+        self.parked(), self.parked()
+        self.replica.wbuf.clear()
+        process_timers(self.poller, {})
+        self.assertEqual(bytes(self.replica.wbuf), self.GETACK)
+        self.assertFalse(server_state.get_ack_pending)
+        self.assertEqual(server_state.master_repl_offset, 31 + 31 + 37, "the GETACK is part of the stream")
+        self.replica.wbuf.clear()
+        process_timers(self.poller, {})
+        self.assertEqual(bytes(self.replica.wbuf), b"", "one GETACK per WAIT that blocked, not per pass")
+
+    def test_an_ack_releases_the_client_with_the_count_once(self):
+        c = self.parked()
+        process_timers(self.poller, {})
+        self.ack(31)  # the replica's offset before the GETACK: exactly c.woff
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b":1\r\n")
+        self.assertEqual((c.blocked, server_state.waiting_clients, c.state), (False, [], STATE_WRITE))
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b"", "answered once")
+
+    def test_an_ack_short_of_the_write_does_not_count(self):
+        c = self.parked()
+        process_timers(self.poller, {})
+        self.ack(30)
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b"")
+        self.assertTrue(c.blocked)
+
+    def test_the_deadline_releases_it_with_the_count_at_that_moment(self):
+        c = self.parked()
+        self.now += 499
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b"")
+        self.now += 1
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b":0\r\n")
+        self.assertEqual(server_state.waiting_clients, [])
+
+    def test_timeout_zero_waits_for_ever(self):
+        # Redis turns a timeout into a deadline only if it is above 0 (getTimeoutFromObjectOrReply)
+        c = self.parked(timeout=b"0")
+        self.assertIsNone(c.wait_deadline)
+        self.now += 10**9
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b"")
+        self.ack(31)
+        process_timers(self.poller, {})
+        self.assertEqual(self.sent(c), b":1\r\n")
+
+    def test_pipelined_requests_wait_behind_it(self):
+        # Replies keep the requests' order, and the WAIT's target stays put while it waits
+        c = self.conn()
+        self.send(c, (b"SET", b"foo", b"123"), (b"WAIT", b"1", b"500"), (b"PING",), (b"SET", b"b", b"2"))
+        self.assertEqual(self.sent(c), b"+OK\r\n")
+        self.assertEqual((c.woff, bytes(c.rbuf)), (31, resp_cmd(b"PING") + resp_cmd(b"SET", b"b", b"2")))
+        process_timers(self.poller, {})
+        self.ack(31)
+        process_timers(self.poller, {})
+        networking.process_read_buffer(c)  # what the event loop does once wbuf has drained
+        self.assertEqual(self.sent(c), b":1\r\n+PONG\r\n+OK\r\n")
+
+    def test_poll_wakes_at_the_earliest_wait_deadline(self):
+        db.db_set(b"k", b"v", 10_000)
+        self.parked()
+        self.assertEqual(next_timeout_ms(), 500)
+        self.now += 200
+        self.assertEqual(next_timeout_ms(), 300)
+
+    def test_an_overdue_deadline_means_do_not_sleep(self):
+        # poll() takes a negative timeout as "for ever"
+        self.parked()
+        self.now += 600
+        self.assertEqual(next_timeout_ms(), 0)
+
+    def test_waiting_for_ever_does_not_wake_the_loop(self):
+        self.parked(timeout=b"0")
+        self.assertEqual(next_timeout_ms(), -1)
+
+    def test_a_client_that_leaves_while_waiting_is_forgotten(self):
+        c = self.parked()
+        networking.close_conn(c, self.poller, {c.fd: c})
+        self.assertEqual(server_state.waiting_clients, [])
+
+    def test_get_ack_pending_is_reset_by_fresh_server_state(self):
+        # fresh_server_state resets the dataclass's fields only: a plain class attribute would
+        # carry one test's pending GETACK into the next
+        self.assertIn("get_ack_pending", vars(ServerState()))
 
 
 class TestSendingTheRdbFile(unittest.TestCase):

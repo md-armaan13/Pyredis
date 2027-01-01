@@ -525,6 +525,34 @@ class TestFeedReplicas(unittest.TestCase):
         replication.replication_feed_replicas([b"set", b"k", b"a\r\n+OK\xff"])
         self.assertEqual(bytes(r.wbuf), b"*3\r\n$3\r\nset\r\n$1\r\nk\r\n$7\r\na\r\n+OK\xff\r\n")
 
+    def test_the_bytes_count_into_the_masters_offset(self):
+        # WAIT step 3: master_repl_offset is how far the stream has got, in bytes
+        self.replica(REPL_ONLINE)
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual(server_state.master_repl_offset, len(self.SET))
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual(server_state.master_repl_offset, 2 * len(self.SET))
+
+    def test_the_bytes_count_once_however_many_replicas(self):
+        for state in (REPL_ONLINE, REPL_ONLINE, REPL_SEND_BULK, REPL_WAIT_BGSAVE_START):
+            self.replica(state)
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual(server_state.master_repl_offset, len(self.SET))
+
+    def test_no_replicas_no_stream_no_offset(self):
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual(server_state.master_repl_offset, 0)
+
+    def test_a_replica_does_not_count_what_it_passes_on(self):
+        # A connected replica counts its offset from the bytes it reads from its master
+        # (process_read_buffer); counting here as well would count them twice
+        link = socket.socket()
+        self.addCleanup(link.close)
+        fresh_server_state(self, master_host="127.0.0.1", master_port=6380, master_sock=link)
+        self.replica(REPL_ONLINE)
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual(server_state.master_repl_offset, 0)
+
     def test_every_replica_gets_its_own_copy(self):
         a, b = self.replica(REPL_ONLINE), self.replica(REPL_ONLINE)
         replication.replication_feed_replicas([b"SET", b"foo", b"1"])

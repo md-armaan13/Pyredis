@@ -13,7 +13,10 @@ from pyredis.resp.rdb import (
 )
 from pyredis.resp.replication import (
     replication_bgsave_done,
+    replication_feed_replicas,
     replication_next_rdb_chunk,
+    replication_next_wait_deadline,
+    replication_release_waiting,
     replication_start_pending_fork,
 )
 from pyredis.resp.state import server_state
@@ -28,10 +31,14 @@ CHILD_CHECK_INTERVAL_MS = 100
 def next_timeout_ms() -> int:
     """Return the number of milliseconds to sleep until the next event."""
     ttl_deadline = db_next_deadline()
+    repl_wait_deadline = replication_next_wait_deadline()
     now = now_ms()
     timeout = -1
     if ttl_deadline is not None:
         timeout = max(0, ttl_deadline - now)
+    if repl_wait_deadline is not None:
+        wait_ms = max(0, repl_wait_deadline - now)
+        timeout = wait_ms if timeout == -1 else min(timeout, wait_ms)
     if rdb_child_running():
         if timeout == -1:
             timeout = CHILD_CHECK_INTERVAL_MS
@@ -68,6 +75,9 @@ def close_conn(
     if conn.is_master:
         print("Connection with master lost")
         server_state.master_sock = None
+    if conn in server_state.waiting_clients:
+        server_state.waiting_clients.remove(conn)
+
     poller.unregister(conn.fd)
     conn.con_socket.close()
     del connections[conn.fd]
@@ -165,6 +175,8 @@ def flush_buffer(conn: Client):
 
 def process_read_buffer(conn: Client):
     while True:
+        if conn.blocked:
+            break
         if len(conn.wbuf) - conn.wbuf_sent > MAX_WBUF:
             print("Write buffer exceeds maximum allowed size")
             break
@@ -235,6 +247,17 @@ def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
     for conn in replication_start_pending_fork():
         close_conn(conn, poller, connections)
     rdb_cron()  # after the check: a save that just finished frees the way for the next
+    if server_state.get_ack_pending:
+        replication_feed_replicas([b"REPLCONF", b"GETACK", b"*"])
+        server_state.get_ack_pending = False
+    waiting_clients = replication_release_waiting(now)
+    for c in waiting_clients:
+        server_state.waiting_clients.remove(c)
+        c.wait_numreplicas = 0
+        c.wait_deadline = None
+        c.state = STATE_WRITE
+        poller.modify(c.fd, select.POLLOUT)
+
     for conn in server_state.replicas:
         if conn.wbuf and conn.state == STATE_READ:
             conn.state = STATE_WRITE

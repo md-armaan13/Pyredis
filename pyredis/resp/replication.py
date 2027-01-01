@@ -285,6 +285,10 @@ def replication_next_rdb_chunk(conn) -> bool:
 def replication_feed_replicas(argv: list[bytes]) -> None:
     """Send a command to all replicas that are online and not waiting for a BGSAVE."""
     data = _build_command(*argv)
+
+    if len(server_state.replicas) > 0 and server_state.master_sock is None:
+        server_state.master_repl_offset += len(data)
+
     for conn in server_state.replicas:
         if conn.repl_state == REPL_ONLINE:
             conn.wbuf += data
@@ -318,3 +322,42 @@ def _read_rdb_payload(conn) -> bytes:
         remaining -= len(chunk)
 
     return rdb_data
+
+
+def replication_count_acks(offset: int) -> int:
+    """Count how many replicas have acknowledged at least offset bytes."""
+    return sum(
+        1
+        for r in server_state.replicas
+        if r.ack_offset >= offset and r.repl_state == REPL_ONLINE
+    )
+
+
+def replication_release_waiting(now: int) -> list[Client]:
+    """Release replicas that have been waiting for a BGSAVE for too long."""
+
+    clients_to_release = []
+    for conn in server_state.waiting_clients:
+        count = replication_count_acks(conn.woff)
+        if count >= conn.wait_numreplicas or (
+            conn.wait_deadline is not None and now >= conn.wait_deadline
+        ):
+            conn.blocked = False
+            conn.add_reply_int(count)
+            conn.wbuf += conn.reply
+            conn.reply.clear()
+            clients_to_release.append(conn)
+
+    return clients_to_release
+
+
+def replication_next_wait_deadline() -> int | None:
+    """Return the timestamp of the next waiting replica that will timeout."""
+    wait_deadline = None
+    for conn in server_state.waiting_clients:
+        if conn.wait_deadline is not None:
+            if wait_deadline is None:
+                wait_deadline = conn.wait_deadline
+            else:
+                wait_deadline = min(wait_deadline, conn.wait_deadline)
+    return wait_deadline

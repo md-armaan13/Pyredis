@@ -1158,6 +1158,123 @@ class TestReplicationStage12ManyReplicas(unittest.TestCase):
                 self.assertEqual(recv_exact(s, len(self.EXPECTED)), self.EXPECTED)
 
 
+class TestReplicationStage16And17Wait(unittest.TestCase):
+    """Replication, stages MY8 and TU8: WAIT numreplicas timeout, before any write. With no
+    replicas the tester expects :0 at once; with several connected (their number is random) it
+    expects that number, whatever numreplicas asks for."""
+
+    setUp = TestReplicationStage10RdbFile.setUp
+    handshake = TestReplicationStage10RdbFile.handshake
+
+    def wait(self, *args: bytes) -> bytes:
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(c.close)
+        c.sendall(resp_cmd(b"WAIT", *args))
+        return recv_line(c)
+
+    def test_no_replicas_replies_zero_at_once(self):
+        start = time.monotonic()
+        self.assertEqual(self.wait(b"0", b"60000"), b":0\r\n")
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_replies_with_the_number_of_connected_replicas(self):
+        replicas = [self.handshake()[0] for _ in range(4)]
+        for asked in (b"3", b"4", b"9"):
+            with self.subTest(numreplicas=asked):
+                self.assertEqual(self.wait(asked, b"500"), b":4\r\n")
+        self.assertEqual(len(replicas), 4)
+
+    def test_a_replica_that_leaves_is_no_longer_counted(self):
+        replicas = [self.handshake()[0] for _ in range(3)]
+        replicas[0].close()
+        deadline = time.monotonic() + 3
+        while self.wait(b"0", b"0") != b":2\r\n" and time.monotonic() < deadline:
+            time.sleep(0.05)  # until the master's loop has seen the connection close
+        self.assertEqual(self.wait(b"0", b"0"), b":2\r\n")
+
+
+class TestReplicationStage18WaitAfterWrites(unittest.TestCase):
+    """Replication, stage NA2: after writes, WAIT sends REPLCONF GETACK * to the replicas and
+    replies once enough of them have acked the client's writes, or at the timeout, with the
+    number that have. The tester's replicas only ACK when asked, and some never do."""
+
+    setUp = TestReplicationStage10RdbFile.setUp
+    handshake = TestReplicationStage10RdbFile.handshake
+    GETACK = resp_cmd(b"REPLCONF", b"GETACK", b"*")
+
+    def client(self) -> socket.socket:
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(c.close)
+        return c
+
+    def write(self, c: socket.socket, replicas, key: bytes, value: bytes) -> None:
+        c.sendall(resp_cmd(b"SET", key, value))
+        self.assertEqual(recv_line(c), b"+OK\r\n")
+        for s in replicas:
+            self.assertEqual(recv_exact(s, len(resp_cmd(b"SET", key, value))), resp_cmd(b"SET", key, value))
+
+    def test_like_the_tester(self):
+        replicas = [self.handshake()[0] for _ in range(3)]
+        c = self.client()
+        self.write(c, replicas, b"foo", b"123")
+        start = time.monotonic()
+        c.sendall(resp_cmd(b"WAIT", b"1", b"500"))
+        for s in replicas:
+            self.assertEqual(recv_exact(s, len(self.GETACK)), self.GETACK)
+        for s in replicas[:2]:
+            s.sendall(resp_cmd(b"REPLCONF", b"ACK", b"31"))  # the offset before the GETACK
+        self.assertIn(recv_line(c), (b":1\r\n", b":2\r\n"))
+        self.assertLess(time.monotonic() - start, 0.4, "answered when the first ACK came, not at the timeout")
+
+        # 3 asked, 2 answer: the timeout decides, and the reply is the number that did
+        self.write(c, replicas, b"bar", b"456")
+        start = time.monotonic()
+        c.sendall(resp_cmd(b"WAIT", b"3", b"500"))
+        for s in replicas:
+            self.assertEqual(recv_exact(s, len(self.GETACK)), self.GETACK)
+        for s in replicas[:2]:
+            s.sendall(resp_cmd(b"REPLCONF", b"ACK", b"%d" % (31 + 37 + 31)))
+        self.assertEqual(recv_line(c), b":2\r\n")
+        self.assertGreaterEqual(time.monotonic() - start, 0.45)
+
+    def test_replies_keep_their_order_behind_a_wait(self):
+        replicas = [self.handshake()[0]]
+        c = self.client()
+        c.sendall(resp_cmd(b"SET", b"foo", b"123") + resp_cmd(b"WAIT", b"1", b"2000") + resp_cmd(b"PING"))
+        self.assertEqual(recv_line(c), b"+OK\r\n")
+        recv_exact(replicas[0], len(resp_cmd(b"SET", b"foo", b"123")) + len(self.GETACK))
+        replicas[0].sendall(resp_cmd(b"REPLCONF", b"ACK", b"31"))
+        self.assertEqual(recv_line(c), b":1\r\n")
+        self.assertEqual(recv_line(c), b"+PONG\r\n")
+
+    def test_timeout_zero_waits_until_enough_replicas_ack(self):
+        replicas = [self.handshake()[0]]
+        c = self.client()
+        self.write(c, replicas, b"foo", b"123")
+        c.sendall(resp_cmd(b"WAIT", b"1", b"0"))
+        self.assertEqual(recv_exact(replicas[0], len(self.GETACK)), self.GETACK)
+        c.settimeout(0.7)
+        with self.assertRaises(socket.timeout):
+            c.recv(10)
+        replicas[0].sendall(resp_cmd(b"REPLCONF", b"ACK", b"31"))
+        c.settimeout(3)
+        self.assertEqual(recv_line(c), b":1\r\n")
+
+    def test_a_client_that_leaves_while_waiting_does_not_disturb_the_server(self):
+        replicas = [self.handshake()[0]]
+        c = self.client()
+        self.write(c, replicas, b"foo", b"123")
+        c.sendall(resp_cmd(b"WAIT", b"1", b"2000"))
+        recv_exact(replicas[0], len(self.GETACK))
+        c.close()
+        time.sleep(0.2)
+        replicas[0].sendall(resp_cmd(b"REPLCONF", b"ACK", b"31"))
+        other = self.client()
+        other.sendall(resp_cmd(b"PING") + resp_cmd(b"WAIT", b"0", b"0"))
+        self.assertEqual(recv_line(other), b"+PONG\r\n")
+        self.assertEqual(recv_line(other), b":1\r\n")
+
+
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "needs redis-server and redis-cli")
 class TestARealRedisReplica(unittest.TestCase):
     """A throwaway redis-server (8.4 here) replicating from Pyredis: it loads the RDB file, then

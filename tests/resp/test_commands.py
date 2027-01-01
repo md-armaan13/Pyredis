@@ -13,7 +13,13 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import db, rdb
-from pyredis.resp.client import REPL_ONLINE, REPL_WAIT_BGSAVE_START, Client
+from pyredis.resp.client import (
+    REPL_ONLINE,
+    REPL_SEND_BULK,
+    REPL_WAIT_BGSAVE_END,
+    REPL_WAIT_BGSAVE_START,
+    Client,
+)
 from pyredis.resp.commands import handlers, process_command
 from pyredis.resp.commands.errors import NOT_AN_INTEGER, CommandError, int_arg
 from pyredis.resp.commands.handlers import _config_get
@@ -492,7 +498,7 @@ class TestTable(unittest.TestCase):
         # From COMMAND INFO on redis-server 8.4
         expected = {
             "ping": -1, "echo": 2, "get": 2, "set": -3, "keys": 2, "save": 1, "lastsave": 1, "bgsave": -1, "info": -1, "replconf": -1,
-            "psync": -3, "config": -2, "config|get": -3,
+            "psync": -3, "wait": 3, "config": -2, "config|get": -3,
         }
         self.assertEqual({name: c.arity for name, c in self.entries()}, expected)
 
@@ -967,6 +973,34 @@ class TestPropagation(unittest.TestCase):
                 run(*args)
                 self.assertEqual(self.sent(), b"")
 
+    def test_a_write_moves_the_clients_woff_to_the_end_of_the_stream(self):
+        # WAIT step 3, Redis's c->woff: the offset right after this client's last propagated write
+        c = new_client(self, b"SET", b"foo", b"1")
+        process_command(c)
+        self.assertEqual(c.woff, len(b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n"))
+        self.assertEqual(c.woff, server_state.master_repl_offset)
+
+    def test_reads_and_refused_writes_leave_woff_alone(self):
+        c = new_client(self, b"SET", b"foo", b"1")
+        process_command(c)
+        woff = c.woff
+        for args in [(b"GET", b"foo"), (b"PING",), (b"SET", b"k", b"v", b"PX", b"0"), (b"SET", b"k")]:
+            with self.subTest(args=args):
+                c.argv = list(args)
+                c.reply.clear()
+                process_command(c)
+                self.assertEqual(c.woff, woff)
+
+    def test_each_client_has_its_own_woff(self):
+        a = new_client(self, b"SET", b"a", b"1")
+        process_command(a)
+        b = new_client(self, b"GET", b"a")
+        process_command(b)
+        self.assertEqual(b.woff, 0, "b has written nothing")
+        b.argv = [b"SET", b"b", b"2"]
+        process_command(b)
+        self.assertGreater(b.woff, a.woff)
+
     def test_save_is_not_sent(self):
         # It resets dirty to 0: lower, not higher
         run(b"SET", b"k", b"v")
@@ -988,6 +1022,111 @@ class TestReplconfAck(unittest.TestCase):
     def test_other_options_still_answer(self):
         self.assertEqual(run(b"REPLCONF", b"capa", b"psync2"), b"+OK\r\n")
         self.assertEqual(run(b"REPLCONF", b"foo", b"bar"), b"-ERR Unrecognized REPLCONF option: foo\r\n")
+
+
+# Recorded from redis-server 8.4, a master with no replicas: WAIT <numreplicas> <timeout> ->
+# reply. numreplicas is read like getLongFromObjectOrReply (string2ll: no sign, spaces or leading
+# zeros; negatives allowed), the timeout like getTimeoutFromObjectOrReply, with its own messages.
+# Not ported: "ERR timeout is out of range", which Redis gives when now + timeout overflows int64
+VALUE_ERROR = b"-ERR value is not an integer or out of range\r\n"
+TIMEOUT_ERROR = b"-ERR timeout is not an integer or out of range\r\n"
+REDIS_WAIT = {
+    (b"0", b"60000"): b":0\r\n",
+    (b"-1", b"0"): b":0\r\n",
+    (b"-9223372036854775808", b"1"): b":0\r\n",
+    (b"0", b"9223370000000000000"): b":0\r\n",
+    (b"abc", b"0"): VALUE_ERROR,
+    (b"+1", b"1"): VALUE_ERROR,
+    (b"01", b"1"): VALUE_ERROR,
+    (b" 1", b"1"): VALUE_ERROR,
+    (b"1.0", b"1"): VALUE_ERROR,
+    (b"", b"1"): VALUE_ERROR,
+    (b"9223372036854775808", b"1"): VALUE_ERROR,
+    (b"abc", b"-1"): VALUE_ERROR,
+    (b"0", b"abc"): TIMEOUT_ERROR,
+    (b"0", b"1.5"): TIMEOUT_ERROR,
+    (b"0", b"+5"): TIMEOUT_ERROR,
+    (b"0", b"00"): TIMEOUT_ERROR,
+    (b"0", b" 5"): TIMEOUT_ERROR,
+    (b"0", b""): TIMEOUT_ERROR,
+    (b"0", b"9223372036854775808"): TIMEOUT_ERROR,
+    (b"0", b"-1"): b"-ERR timeout is negative\r\n",
+}
+
+
+class TestWait(unittest.TestCase):
+    """WAIT numreplicas timeout (Redis's waitCommand): how many replicas have this client's
+    writes. Stage MY8: a master with no replicas replies :0 at once. Replies recorded from
+    redis-server 8.4 on a throwaway master."""
+
+    def setUp(self):
+        fresh_server_state(self)
+
+    def test_no_replicas_replies_zero(self):
+        self.assertEqual(run(b"WAIT", b"0", b"60000"), b":0\r\n")
+
+    def test_matches_redis_for_every_recorded_command(self):
+        for args, expected in REDIS_WAIT.items():
+            with self.subTest(args=args):
+                self.assertEqual(run(b"WAIT", *args), expected)
+
+    def test_numreplicas_is_read_before_the_timeout(self):
+        # Both bad: the first number's message wins, as in waitCommand
+        self.assertEqual(run(b"WAIT", b"x", b"y"), VALUE_ERROR)
+        self.assertEqual(run(b"WAIT", b"x", b"-5"), VALUE_ERROR)
+
+    def test_the_command_name_ignores_case(self):
+        self.assertEqual(run(b"wait", b"0", b"0"), b":0\r\n")
+        self.assertEqual(run(b"Wait", b"0", b"0"), b":0\r\n")
+
+    def test_exactly_two_arguments(self):
+        # Arity 3, checked by the dispatcher before the handler runs
+        for args in [(), (b"1",), (b"0", b"0", b"x")]:
+            with self.subTest(args=args):
+                self.assertEqual(run(b"WAIT", *args), b"-ERR wrong number of arguments for 'wait' command\r\n")
+
+    def add_replicas(self, *states: int) -> None:
+        for state in states:
+            r = new_client(self)
+            r.repl_state = state
+            server_state.replicas.append(r)
+
+    def test_counts_only_online_replicas(self):
+        # Stage TU8. A replica waiting for its file, or still receiving it, has none of the
+        # writes yet (Redis's replicationCountAcksByOffset skips it)
+        self.add_replicas(REPL_ONLINE, REPL_WAIT_BGSAVE_START, REPL_ONLINE, REPL_WAIT_BGSAVE_END,
+                          REPL_SEND_BULK, REPL_ONLINE)
+        self.assertEqual(run(b"WAIT", b"0", b"0"), b":3\r\n")
+
+    def test_replies_with_every_replica_not_the_number_asked_for(self):
+        self.add_replicas(REPL_ONLINE, REPL_ONLINE, REPL_ONLINE)
+        for asked in (b"0", b"1", b"3"):  # asking for more waits until the timeout (step 4)
+            with self.subTest(numreplicas=asked):
+                self.assertEqual(run(b"WAIT", asked, b"500"), b":3\r\n")
+
+    def test_a_replica_counts_once_it_has_acked_this_clients_last_write(self):
+        # WAIT step 3: each ONLINE replica's ack_offset against the asking client's woff.
+        # numreplicas 0 is always satisfied, so the reply is the count, at once
+        self.add_replicas(REPL_ONLINE)
+        replica = server_state.replicas[0]
+        writer = new_client(self, b"WAIT", b"0", b"0")
+        writer.woff = 31  # as after SET foo 123
+        process_command(writer)
+        self.assertEqual(bytes(writer.reply), b":0\r\n", "acked 0 of the 31 bytes")
+        self.assertEqual(run(b"WAIT", b"0", b"0"), b":1\r\n", "a client with no writes: woff 0")
+        replica.ack_offset = 31
+        writer.reply.clear()
+        process_command(writer)
+        self.assertEqual(bytes(writer.reply), b":1\r\n")
+
+    def test_a_replica_refuses_before_reading_the_arguments(self):
+        # Pyredis's own wording (Redis: "ERR WAIT cannot be used with replica instances. ...");
+        # the check comes first, so bad numbers get the same refusal
+        fresh_server_state(self, master_host="127.0.0.1", master_port=6380)
+        refusal = run(b"WAIT", b"0", b"0")
+        self.assertTrue(refusal.startswith(b"-ERR WAIT "), refusal)
+        self.assertEqual(run(b"WAIT", b"abc", b"abc"), refusal)
+        self.assertEqual(run(b"WAIT", b"1", b"-1"), refusal)
 
 
 class TestPackageLayout(unittest.TestCase):

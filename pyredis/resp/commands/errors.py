@@ -16,6 +16,9 @@ class CommandError(Exception):
 SYNTAX_ERROR = "ERR syntax error"
 NOT_AN_INTEGER = "ERR value is not an integer or out of range"
 BGSAVE_IN_PROGRESS = "ERR Background save already in progress"
+# A timeout in milliseconds (Redis's getTimeoutFromObjectOrReply)
+TIMEOUT_NOT_AN_INTEGER = "ERR timeout is not an integer or out of range"
+TIMEOUT_NEGATIVE = "ERR timeout is negative"
 
 
 def wrong_arity(name: str) -> str:

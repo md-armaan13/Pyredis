@@ -5,12 +5,14 @@ a request by raising CommandError (errors.py), never by writing an error reply i
 
 import os
 
-from pyredis.resp.client import REPL_WAIT_BGSAVE_START, Client
+from pyredis.resp.client import REPL_ONLINE, REPL_WAIT_BGSAVE_START, Client
 from pyredis.resp.commands.errors import (
     BGSAVE_IN_PROGRESS,
     CommandError,
     NOT_AN_INTEGER,
     SYNTAX_ERROR,
+    TIMEOUT_NEGATIVE,
+    TIMEOUT_NOT_AN_INTEGER,
     int_arg,
     invalid_expire_time,
     unrecognized_replconf_option,
@@ -27,6 +29,7 @@ from pyredis.resp.rdb import (
 )
 from pyredis.resp.replication import (
     replication_continue_reply,
+    replication_count_acks,
     replication_fullresync_reply,
     replication_info,
     replication_try_partial,
@@ -34,6 +37,7 @@ from pyredis.resp.replication import (
 from pyredis.resp.state import server_state
 from pyredis.resp.stringmatch import compile_pattern
 from pyredis.resp.protocol import INT64_MAX, _parse_int
+from pyredis.utils import now_ms
 
 
 def _ping(c: Client) -> None:
@@ -196,8 +200,11 @@ def _replconf(c: Client) -> None:
         elif name == b"capa":
             pass
         elif name == b"ack":
-            # A replica's progress report, sent once a second. Never answered: the replica
-            # reads whatever comes back on this connection as part of the stream
+            value = _parse_int(value)
+            if value is None:
+                return
+            if value > c.ack_offset:
+                c.ack_offset = value
             return
         elif name == b"getack":
             if not c.is_master:
@@ -235,3 +242,27 @@ def _psync(c: Client) -> None:
 
         c.repl_state = REPL_WAIT_BGSAVE_START
         server_state.replicas.append(c)
+
+
+def _wait(c: Client) -> None:
+
+    if server_state.master_host is not None:
+        raise CommandError("ERR WAIT is only valid for master server")
+
+    # Redis's order: numreplicas first (any int64, negatives too), then the timeout in ms
+    numslaves = int_arg(c.argv[1])
+    timeout = _parse_int(c.argv[2])
+    if timeout is None:
+        raise CommandError(TIMEOUT_NOT_AN_INTEGER)
+    if timeout < 0:
+        raise CommandError(TIMEOUT_NEGATIVE)
+
+    count = replication_count_acks(c.woff)
+    if count >= numslaves:
+        c.add_reply_int(count)
+        return
+    c.blocked = True
+    c.wait_numreplicas = numslaves
+    c.wait_deadline = now_ms() + timeout if timeout != 0 else None
+    server_state.waiting_clients.append(c)
+    server_state.get_ack_pending = True

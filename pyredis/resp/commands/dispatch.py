@@ -41,6 +41,7 @@ def process_command(c: Client) -> None:
         command.handler(c)
         if server_state.dirty > dirty_before:
             replication_feed_replicas(argv)
+            c.woff = server_state.master_repl_offset
     except CommandError as e:
         c.reply.clear()
         c.add_reply_error(str(e))

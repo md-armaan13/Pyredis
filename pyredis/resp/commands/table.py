@@ -21,6 +21,7 @@ from pyredis.resp.commands.handlers import (
     _set,
     _replconf,
     _psync,
+    _wait,
 )
 
 # Takes the client that sent the request, like Redis's xxxCommand(client *c)
@@ -45,6 +46,7 @@ COMMANDS: dict[bytes, Command] = {
     b"bgsave": Command("bgsave", _bgsave, -1),
     b"info": Command("info", _info, -1),
     b"replconf": Command("replconf", _replconf, -1),
+    b"wait": Command("wait", _wait, 3),
     b"psync": Command("psync", _psync, -3),
     b"config": Command(
         "config",
