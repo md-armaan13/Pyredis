@@ -324,6 +324,14 @@ def _read_rdb_payload(conn) -> bytes:
     return rdb_data
 
 
+def replication_send_ack(master: Client) -> None:
+    """Queue REPLCONF ACK <offset> on the master link: the bytes of the stream this replica has
+    processed (Redis's replicationSendAck). The master never answers it."""
+    master.wbuf += _build_command(
+        b"REPLCONF", b"ACK", b"%d" % server_state.master_repl_offset
+    )
+
+
 def replication_count_acks(offset: int) -> int:
     """Count how many replicas have acknowledged at least offset bytes."""
     return sum(

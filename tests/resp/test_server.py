@@ -5,6 +5,7 @@ CodeCrafters runs it, except on a free port: the real redis-server may hold 6379
 """
 
 import os
+import re
 import shutil
 import signal
 import socket
@@ -47,6 +48,23 @@ def recv_line(sock: socket.socket, timeout: float = 3.0) -> bytes:
             break
         buf += chunk
     return buf
+
+
+# A replica's once-a-second REPLCONF ACK to its master, whatever the offset
+PERIODIC_ACK = re.compile(rb"\*3\r\n\$8\r\nREPLCONF\r\n\$3\r\nACK\r\n\$[0-9]+\r\n[0-9]+\r\n")
+
+
+def sent_besides_acks(conn: socket.socket, seconds: float) -> bytes:
+    """What a replica sends its master in that time, without its periodic ACKs: a replica
+    answers nothing else the master sends, except GETACK."""
+    conn.settimeout(seconds)
+    data = b""
+    try:
+        while chunk := conn.recv(4096):
+            data += chunk
+    except socket.timeout:
+        pass
+    return PERIODIC_ACK.sub(b"", data)
 
 
 class RespServerTestCase(unittest.TestCase):
@@ -904,9 +922,7 @@ class TestReplicationStage13ReplicaAppliesTheStream(unittest.TestCase):
         while self.get(b"baz") != b"$1\r\n3\r\n" and time.time() < deadline:
             time.sleep(0.05)
         self.assertEqual([self.get(k) for k in (b"foo", b"bar", b"baz")], [b"$1\r\n1\r\n", b"$1\r\n2\r\n", b"$1\r\n3\r\n"])
-        conn.settimeout(0.5)
-        with self.assertRaises(socket.timeout):
-            conn.recv(10)  # not a single +OK back to the master
+        self.assertEqual(sent_besides_acks(conn, 0.5), b"")  # not a single +OK back to the master
 
     def test_commands_sent_later_are_applied_too(self):
         conn = self.handshake(b"$88\r\n" + self.EMPTY_RDB)
@@ -943,9 +959,21 @@ class TestReplicationStage14And15Acks(unittest.TestCase):
                              (resp_cmd(b"SET", b"foo", b"1") + resp_cmd(b"SET", b"bar", b"2") + getack, 146)]:
             conn.sendall(sent)
             self.assertEqual(recv_exact(conn, len(self.ack(offset))), self.ack(offset))
-        conn.settimeout(0.5)
+        self.assertEqual(sent_besides_acks(conn, 0.5), b"")  # nothing for the PING or the SETs
+
+    def test_an_ack_every_second_without_being_asked(self):
+        # The first a second after the link comes up, so the tester's GETACKs, right after the
+        # handshake, get their replies alone; then one a second, with the offset processed so far
+        conn = self.handshake(b"$88\r\n" + self.EMPTY_RDB)
+        conn.settimeout(0.7)
         with self.assertRaises(socket.timeout):
-            conn.recv(10)  # nothing for the PING or the SETs
+            conn.recv(10)
+        conn.settimeout(3)
+        self.assertEqual(recv_exact(conn, len(self.ack(0))), self.ack(0))
+        conn.sendall(resp_cmd(b"PING"))  # 14 bytes of stream, never answered
+        start = time.monotonic()
+        self.assertEqual(recv_exact(conn, len(self.ack(14))), self.ack(14))
+        self.assertGreater(time.monotonic() - start, 0.5, "about a second after the last one")
 
 
 class TestReplicationStage8Replconf(RespServerTestCase):

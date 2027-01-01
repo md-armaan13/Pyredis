@@ -452,6 +452,83 @@ class TestWaitBlocking(FakeClockTestCase):
         self.assertIn("get_ack_pending", vars(ServerState()))
 
 
+class TestPeriodicAck(FakeClockTestCase):
+    """A replica sends REPLCONF ACK <offset> to its master once a second without being asked
+    (Redis's replicationCron -> replicationSendAck): a Redis master drops a replica whose last
+    ACK is older than repl-timeout, and a periodic ACK can answer a WAIT there. The first one
+    comes a second after the link joins the loop, so a GETACK right after the handshake (the
+    tester's) gets its reply alone."""
+
+    ACK_0 = resp_cmd(b"REPLCONF", b"ACK", b"0")
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch("builtins.print"))
+        self.master_end, self.replica_end = tcp_pair()
+        self.addCleanup(self.master_end.close)
+        self.addCleanup(self.replica_end.close)
+        self.poller, self.connections = select.poll(), {}
+        self.link = networking.add_master_link(self.replica_end, self.poller, self.connections)
+
+    def sent(self) -> bytes:
+        out = bytes(self.link.wbuf)
+        self.link.wbuf.clear()
+        self.link.state = STATE_READ
+        return out
+
+    def test_the_first_ack_comes_a_second_after_the_link(self):
+        process_timers(self.poller, self.connections)
+        self.now += 999
+        process_timers(self.poller, self.connections)
+        self.assertEqual(self.sent(), b"")
+        self.now += 1
+        process_timers(self.poller, self.connections)
+        self.assertEqual(bytes(self.link.wbuf), self.ACK_0)
+        self.assertEqual(self.link.state, STATE_WRITE)
+        self.assertIn((self.link.fd, select.POLLOUT), self.poller.poll(100))
+
+    def test_then_once_a_second(self):
+        self.now += 1000
+        process_timers(self.poller, self.connections)
+        self.assertEqual(self.sent(), self.ACK_0)
+        self.now += 999
+        process_timers(self.poller, self.connections)
+        self.assertEqual(self.sent(), b"")
+        self.now += 1
+        process_timers(self.poller, self.connections)
+        self.assertEqual(self.sent(), self.ACK_0)
+
+    def test_it_reports_the_bytes_processed_so_far(self):
+        # master_repl_offset on a replica: every command processed from the master, added
+        # after the command ran (process_read_buffer)
+        self.link.rbuf += resp_cmd(b"PING") + resp_cmd(b"SET", b"foo", b"1") + b"*3\r\n$3\r\nSET"  # the last one half here
+        networking.process_read_buffer(self.link)
+        self.now += 1000
+        process_timers(self.poller, self.connections)
+        self.assertEqual(self.sent(), resp_cmd(b"REPLCONF", b"ACK", b"%d" % (14 + 29)))
+
+    def test_poll_wakes_for_it(self):
+        self.assertEqual(next_timeout_ms(), 1000)
+        self.now += 400
+        self.assertEqual(next_timeout_ms(), 600)
+        self.now += 700
+        self.assertEqual(next_timeout_ms(), 0, "overdue: don't sleep")
+
+    def test_it_stops_when_the_link_closes(self):
+        networking.close_conn(self.link, self.poller, self.connections)
+        self.assertIsNone(server_state.repl_next_ack_ms)
+        self.assertEqual(next_timeout_ms(), -1)
+        self.now += 5000
+        process_timers(self.poller, self.connections)  # nothing to send it on, nothing raised
+
+    def test_a_master_sends_none(self):
+        fresh_server_state(self, save_params=[])
+        self.assertEqual(next_timeout_ms(), -1)
+        self.now += 5000
+        process_timers(self.poller, self.connections)
+        self.assertEqual(bytes(self.link.wbuf), b"")
+
+
 class TestSendingTheRdbFile(unittest.TestCase):
     """Disk mode, lesson 3, in flush_buffer: once a replica's wbuf has drained, the next piece
     of its file goes in and it stays writable, one piece per writable event, so other clients

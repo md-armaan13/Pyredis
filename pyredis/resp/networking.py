@@ -17,6 +17,7 @@ from pyredis.resp.replication import (
     replication_next_rdb_chunk,
     replication_next_wait_deadline,
     replication_release_waiting,
+    replication_send_ack,
     replication_start_pending_fork,
 )
 from pyredis.resp.state import server_state
@@ -26,6 +27,9 @@ MAX_WBUF = 64 * 1024  # 64 KiB
 MAX_POLL_TIMEOUT_MS = (1 << 31) - 1
 TCP_KEEPALIVE_S = 300  # Redis's tcp-keepalive default
 CHILD_CHECK_INTERVAL_MS = 100
+# A replica reports its offset to its master once a second (Redis's replicationCron); a Redis
+# master drops a replica that has sent no ACK for repl-timeout (60 s)
+REPL_ACK_INTERVAL_MS = 1000
 
 
 def next_timeout_ms() -> int:
@@ -39,6 +43,9 @@ def next_timeout_ms() -> int:
     if repl_wait_deadline is not None:
         wait_ms = max(0, repl_wait_deadline - now)
         timeout = wait_ms if timeout == -1 else min(timeout, wait_ms)
+    if server_state.repl_next_ack_ms is not None:
+        ack_ms = max(0, server_state.repl_next_ack_ms - now)
+        timeout = ack_ms if timeout == -1 else min(timeout, ack_ms)
     if rdb_child_running():
         if timeout == -1:
             timeout = CHILD_CHECK_INTERVAL_MS
@@ -59,6 +66,7 @@ def add_master_link(sock, poller, connections) -> Client:
     conn.is_master = True  # Mark this connection as the master link
     connections[conn.fd] = conn
     poller.register(conn.fd, select.POLLIN)
+    server_state.repl_next_ack_ms = now_ms() + REPL_ACK_INTERVAL_MS
     return conn
 
 
@@ -75,6 +83,7 @@ def close_conn(
     if conn.is_master:
         print("Connection with master lost")
         server_state.master_sock = None
+        server_state.repl_next_ack_ms = None
     if conn in server_state.waiting_clients:
         server_state.waiting_clients.remove(conn)
 
@@ -257,6 +266,19 @@ def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
         c.wait_deadline = None
         c.state = STATE_WRITE
         poller.modify(c.fd, select.POLLOUT)
+
+    # A replica: tell the master how far it has got, once a second
+    if (
+        server_state.repl_next_ack_ms is not None
+        and now >= server_state.repl_next_ack_ms
+    ):
+        for conn in connections.values():
+            if conn.is_master:
+                replication_send_ack(conn)
+                if conn.state == STATE_READ:
+                    conn.state = STATE_WRITE
+                    poller.modify(conn.fd, select.POLLOUT)
+        server_state.repl_next_ack_ms = now + REPL_ACK_INTERVAL_MS
 
     for conn in server_state.replicas:
         if conn.wbuf and conn.state == STATE_READ:

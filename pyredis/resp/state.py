@@ -60,6 +60,9 @@ class ServerState:
         default_factory=list
     )  # clients blocked in WAIT, waiting for replicas to ack
     get_ack_pending: bool = False
+    repl_next_ack_ms: int | None = (
+        None  # a replica's next REPLCONF ACK (now_ms), while linked
+    )
 
 
 server_state = ServerState()
