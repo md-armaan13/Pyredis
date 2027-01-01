@@ -10,6 +10,8 @@ from pyredis.resp.commands.errors import (
     wrong_arity,
 )
 from pyredis.resp.commands.table import COMMANDS
+from pyredis.resp.state import server_state
+from pyredis.resp.replication import replication_feed_replicas
 
 
 def process_command(c: Client) -> None:
@@ -35,7 +37,10 @@ def process_command(c: Client) -> None:
         arity = command.arity
         if (arity > 0 and argc != arity) or (arity < 0 and argc < -arity):
             raise CommandError(wrong_arity(command.name))
+        dirty_before = server_state.dirty
         command.handler(c)
+        if server_state.dirty > dirty_before:
+            replication_feed_replicas(argv)
     except CommandError as e:
         c.reply.clear()
         c.add_reply_error(str(e))

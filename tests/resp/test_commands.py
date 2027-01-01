@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import db, rdb
-from pyredis.resp.client import REPL_WAIT_BGSAVE_START, Client
+from pyredis.resp.client import REPL_ONLINE, REPL_WAIT_BGSAVE_START, Client
 from pyredis.resp.commands import handlers, process_command
 from pyredis.resp.commands.errors import NOT_AN_INTEGER, CommandError, int_arg
 from pyredis.resp.commands.handlers import _config_get
@@ -923,6 +923,71 @@ class TestPsync(unittest.TestCase):
         run(b"PSYNC", b"?", b"abc")
         self.assertEqual(self.logged(), ["Replica asks for synchronization",
                                          "Replica asks for synchronization but with a wrong offset"])
+
+
+class TestPropagation(unittest.TestCase):
+    """Stage ZN8: after a command that changed data (server_state.dirty went up, as in Redis's
+    call()), its words go to the replicas. Reads, refused writes and SAVE go nowhere."""
+
+    def setUp(self):
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        fresh_server_state(self, dir=os.fsencode(self.dir))
+        db.g_map.clear()
+        self.addCleanup(db.g_map.clear)
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        self.replica = Client(sock)
+        self.replica.repl_state = REPL_ONLINE
+        server_state.replicas.append(self.replica)
+        self.enterContext(mock.patch("builtins.print"))
+
+    def sent(self) -> bytes:
+        return bytes(self.replica.wbuf)
+
+    def test_a_set_is_sent(self):
+        run(b"SET", b"foo", b"1")
+        self.assertEqual(self.sent(), b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n")
+
+    def test_with_its_options_and_spelling(self):
+        run(b"set", b"k", b"v", b"px", b"60000")
+        self.assertEqual(self.sent(), b"*5\r\n$3\r\nset\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\npx\r\n$5\r\n60000\r\n")
+
+    def test_commands_that_change_nothing_are_not_sent(self):
+        run(b"SET", b"k", b"v")
+        self.replica.wbuf.clear()
+        for args in [(b"GET", b"k"), (b"PING",), (b"ECHO", b"hi"), (b"KEYS", b"*"), (b"INFO",),
+                     (b"CONFIG", b"GET", b"dir"), (b"LASTSAVE",), (b"NOSUCHCOMMAND",)]:
+            with self.subTest(args=args):
+                run(*args)
+                self.assertEqual(self.sent(), b"", "dirty is still above 0, but this command changed nothing")
+
+    def test_a_refused_write_is_not_sent(self):
+        for args in [(b"SET", b"k", b"v", b"BADOPTION"), (b"SET", b"k", b"v", b"PX", b"0"), (b"SET", b"k")]:
+            with self.subTest(args=args):
+                run(*args)
+                self.assertEqual(self.sent(), b"")
+
+    def test_save_is_not_sent(self):
+        # It resets dirty to 0: lower, not higher
+        run(b"SET", b"k", b"v")
+        self.replica.wbuf.clear()
+        self.assertEqual(run(b"SAVE"), b"+OK\r\n")
+        self.assertEqual(self.sent(), b"")
+
+
+class TestReplconfAck(unittest.TestCase):
+    """REPLCONF ACK <offset> [FACK <offset>]: a replica's once-a-second report. Never answered
+    (Redis: "this command does not reply anything"): the replica reads anything sent back on
+    that connection as part of the stream, and drops the link on a reply."""
+
+    def test_no_reply_at_all(self):
+        for args in [(b"ACK", b"0"), (b"ack", b"54"), (b"ACK", b"68", b"FACK", b"68"), (b"ACK", b"not-a-number")]:
+            with self.subTest(args=args):
+                self.assertEqual(run(b"REPLCONF", *args), b"")
+
+    def test_other_options_still_answer(self):
+        self.assertEqual(run(b"REPLCONF", b"capa", b"psync2"), b"+OK\r\n")
+        self.assertEqual(run(b"REPLCONF", b"foo", b"bar"), b"-ERR Unrecognized REPLCONF option: foo\r\n")
 
 
 class TestPackageLayout(unittest.TestCase):

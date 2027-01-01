@@ -263,6 +263,29 @@ class TestProcessTimers(FakeClockTestCase):
             process_timers(select.poll(), {})
         done.assert_not_called()
 
+    def test_replicas_given_bytes_are_armed_once_per_pass(self):
+        # Writes fed to a replica by another client's command: nothing else would ask poll for
+        # POLLOUT on that replica (Redis's handleClientsWithPendingWrites)
+        poller, conns = select.poll(), {}
+        def replica(state, wbuf=b""):
+            client, server = tcp_pair()
+            self.addCleanup(client.close)
+            self.addCleanup(server.close)
+            c = Client(server)
+            c.repl_state, c.state = REPL_ONLINE, state
+            c.wbuf += wbuf
+            server_state.replicas.append(c)
+            poller.register(c.fd, select.POLLIN)
+            conns[c.fd] = c
+            return c
+        waiting = replica(STATE_READ, b"*1\r\n$4\r\nPING\r\n")
+        idle = replica(STATE_READ)
+        busy = replica(STATE_WRITE, b"x")
+        with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=False):
+            process_timers(poller, conns)
+        self.assertEqual((waiting.state, idle.state, busy.state), (STATE_WRITE, STATE_READ, STATE_WRITE))
+        self.assertIn((waiting.fd, select.POLLOUT), poller.poll(100))
+
     def test_never_closes_an_idle_connection(self):
         # Redis ships with timeout 0: quiet clients (BLPOP, SUBSCRIBE, replicas) must stay
         client, server = tcp_pair()
@@ -316,6 +339,15 @@ class TestSendingTheRdbFile(unittest.TestCase):
         self.client.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             self.client.recv(10)  # no \r\n after the file
+
+    def test_writes_held_back_during_the_transfer_follow_the_file(self):
+        write = b"*3\r\n$3\r\nSET\r\n$6\r\nduring\r\n$4\r\nsync\r\n"
+        self.replica.repl_pending += write
+        while self.replica.state == STATE_WRITE:
+            networking.flush_buffer(self.replica)
+        header = b"$50000\r\n"
+        self.assertEqual(self.received(len(header) + len(self.content) + len(write)), header + self.content + write)
+        self.assertEqual((self.replica.state, bytes(self.replica.repl_pending)), (STATE_READ, b""))
 
     def test_already_sent_bytes_are_never_sent_again(self):
         networking.flush_buffer(self.replica)  # the header goes, the first piece comes in

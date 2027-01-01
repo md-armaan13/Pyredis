@@ -452,6 +452,17 @@ class TestNextRdbChunk(unittest.TestCase):
         self.assertEqual((r.repl_state, r.repl_file, file.closed), (REPL_ONLINE, None, True))
         self.log.assert_any_call("Synchronization with replica succeeded")
 
+    def test_the_writes_held_back_follow_the_file(self):
+        # Step 4: at the end of the file they move into wbuf, and the replica stays writable
+        r = self.replica(b"REDIS0012")
+        r.repl_pending += b"*1\r\n$4\r\nPING\r\n"
+        replication.replication_next_rdb_chunk(r)
+        r.wbuf.clear()
+        self.assertTrue(replication.replication_next_rdb_chunk(r), "held-back writes still to send")
+        self.assertEqual((bytes(r.wbuf), bytes(r.repl_pending), r.repl_state), (b"*1\r\n$4\r\nPING\r\n", b"", REPL_ONLINE))
+        r.wbuf.clear()
+        self.assertFalse(replication.replication_next_rdb_chunk(r))
+
     def test_nothing_is_added_after_the_file(self):
         r = self.replica(b"REDIS0012")
         replication.replication_next_rdb_chunk(r)
@@ -465,6 +476,62 @@ class TestNextRdbChunk(unittest.TestCase):
         c = Client(sock)
         self.assertFalse(replication.replication_next_rdb_chunk(c))
         self.assertEqual((bytes(c.wbuf), c.repl_state), (b"", None))
+
+
+class TestFeedReplicas(unittest.TestCase):
+    """Stage ZN8: a write goes to each replica as the RESP array the client sent (Redis's
+    replicationFeedSlaves). Online: straight into wbuf. Still getting its file: held back in
+    repl_pending, sent after the file. Waiting for its fork: nothing, its snapshot will hold it."""
+
+    SET = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n"
+
+    def setUp(self):
+        fresh_server_state(self)
+
+    def replica(self, state: int) -> Client:
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        c = Client(sock)
+        c.repl_state = state
+        server_state.replicas.append(c)
+        return c
+
+    def test_an_online_replica_gets_it_in_wbuf(self):
+        r = self.replica(REPL_ONLINE)
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual((bytes(r.wbuf), bytes(r.repl_pending)), (self.SET, b""))
+
+    def test_a_replica_getting_its_file_holds_it_back(self):
+        for state in (REPL_WAIT_BGSAVE_END, REPL_SEND_BULK):
+            with self.subTest(state=state):
+                r = self.replica(state)
+                replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+                self.assertEqual((bytes(r.wbuf), bytes(r.repl_pending)), (b"", self.SET))
+
+    def test_a_replica_waiting_for_its_fork_gets_nothing(self):
+        r = self.replica(REPL_WAIT_BGSAVE_START)
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual((bytes(r.wbuf), bytes(r.repl_pending)), (b"", b""))
+
+    def test_writes_keep_their_order(self):
+        r = self.replica(REPL_ONLINE)
+        for k in (b"a", b"b", b"c"):
+            replication.replication_feed_replicas([b"SET", k, b"1"])
+        self.assertEqual(bytes(r.wbuf), b"".join(b"*3\r\n$3\r\nSET\r\n$1\r\n%s\r\n$1\r\n1\r\n" % k for k in (b"a", b"b", b"c")))
+
+    def test_the_words_go_exactly_as_the_client_sent_them(self):
+        # Case, and any byte: a value holding CRLF must not split the command on the replica
+        r = self.replica(REPL_ONLINE)
+        replication.replication_feed_replicas([b"set", b"k", b"a\r\n+OK\xff"])
+        self.assertEqual(bytes(r.wbuf), b"*3\r\n$3\r\nset\r\n$1\r\nk\r\n$7\r\na\r\n+OK\xff\r\n")
+
+    def test_every_replica_gets_its_own_copy(self):
+        a, b = self.replica(REPL_ONLINE), self.replica(REPL_ONLINE)
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
+        self.assertEqual((bytes(a.wbuf), bytes(b.wbuf)), (self.SET, self.SET))
+
+    def test_no_replicas_is_fine(self):
+        replication.replication_feed_replicas([b"SET", b"foo", b"1"])
 
 
 class FakeMaster:

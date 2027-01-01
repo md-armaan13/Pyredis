@@ -38,6 +38,7 @@ class Client:
         self.ack_offset = 0
         self.repl_state: int | None = None
         self.repl_file = None
+        self.repl_pending = bytearray()
 
     def add_reply_simple(self, s: bytes) -> None:
         """+<s>: only for words the server chooses (addReplyStatus)."""

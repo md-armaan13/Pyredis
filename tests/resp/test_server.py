@@ -971,6 +971,88 @@ class TestReplicationStage10RdbFile(unittest.TestCase):
         self.assertIn("RDB looks OK", r.stdout + r.stderr)
 
 
+class TestReplicationStage11Propagation(TestReplicationStage10RdbFile):
+    """Replication, stage ZN8: after the file, the tester sends SET foo 1, SET bar 2, SET baz 3
+    from another client and expects them, in order, as RESP arrays, on the replication
+    connection. (Inherits the handshake; its own tests run again here, harmlessly.)"""
+
+    def client(self) -> socket.socket:
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(c.close)
+        return c
+
+    def stream(self, s: socket.socket, n: int) -> bytes:
+        return recv_exact(s, n)
+
+    def test_writes_are_propagated_like_the_tester_expects(self):
+        s, _ = self.handshake()
+        c = self.client()
+        for k, v in [(b"foo", b"1"), (b"bar", b"2"), (b"baz", b"3")]:
+            c.sendall(resp_cmd(b"SET", k, v))
+            self.assertEqual(recv_line(c), b"+OK\r\n")
+        expected = resp_cmd(b"SET", b"foo", b"1") + resp_cmd(b"SET", b"bar", b"2") + resp_cmd(b"SET", b"baz", b"3")
+        self.assertEqual(self.stream(s, len(expected)), expected)
+
+    def test_reads_are_not_propagated(self):
+        s, _ = self.handshake()
+        c = self.client()
+        for command in [(b"GET", b"foo"), (b"PING",), (b"ECHO", b"x")]:
+            c.sendall(resp_cmd(*command))
+            recv_line(c)
+        c.sendall(resp_cmd(b"SET", b"last", b"1"))
+        recv_line(c)
+        expected = resp_cmd(b"SET", b"last", b"1")
+        self.assertEqual(self.stream(s, len(expected)), expected)  # nothing before it
+
+    def test_an_ack_from_the_replica_gets_no_reply(self):
+        s, _ = self.handshake()
+        s.sendall(resp_cmd(b"REPLCONF", b"ACK", b"0"))
+        s.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            s.recv(10)
+
+
+@unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "needs redis-server and redis-cli")
+class TestARealRedisReplica(unittest.TestCase):
+    """A throwaway redis-server (8.4 here) replicating from Pyredis: it loads the RDB file, then
+    applies the stream. It sends REPLCONF ACK every second, so a reply would make it drop
+    the link: still up after a few seconds means the ACKs were left unanswered."""
+
+    def setUp(self):
+        self.master_port, self.replica_port = free_port(), free_port()
+        master_dir, replica_dir = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (master_dir, replica_dir):
+            self.addCleanup(shutil.rmtree, d, True)
+        master = launch("--port", str(self.master_port), "--dir", master_dir)
+        self.addCleanup(lambda: (master.poll() is None and master.kill(), master.communicate(timeout=5)))
+        wait_for_port(master, self.master_port)
+        self.redis(self.master_port, "SET", "before", "the-file")
+        replica = subprocess.Popen(
+            ["redis-server", "--port", str(self.replica_port), "--dir", replica_dir, "--save", "",
+             "--replicaof", "127.0.0.1", str(self.master_port), "--repl-rdb-channel", "no",
+             "--logfile", os.path.join(replica_dir, "replica.log")])
+        self.addCleanup(lambda: (replica.poll() is None and replica.kill(), replica.wait(timeout=5)))
+
+    def redis(self, port: int, *args: str) -> str:
+        return subprocess.run(["redis-cli", "-p", str(port), *args], capture_output=True, text=True, timeout=10).stdout.strip()
+
+    def wait_for(self, key: str, value: str) -> None:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self.redis(self.replica_port, "GET", key) == value:
+                return
+            time.sleep(0.1)
+        self.fail(f"the replica never had {key}={value}")
+
+    def test_the_file_then_the_stream_and_the_link_stays_up(self):
+        self.wait_for("before", "the-file")      # from the RDB file
+        self.redis(self.master_port, "SET", "after", "the-stream")
+        self.wait_for("after", "the-stream")     # from the stream
+        time.sleep(2.5)                          # two ACKs later
+        info = self.redis(self.replica_port, "INFO", "replication")
+        self.assertIn("master_link_status:up", info)
+
+
 class TestNoIdleTimeout(RespServerTestCase):
     def test_a_quiet_client_stays_connected(self):
         # Redis: timeout 0. The book server closes clients after 5 s; this one must not

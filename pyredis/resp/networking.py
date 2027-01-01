@@ -218,6 +218,10 @@ def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
     for conn in replication_start_pending_fork():
         close_conn(conn, poller, connections)
     rdb_cron()  # after the check: a save that just finished frees the way for the next
+    for conn in server_state.replicas:
+        if conn.wbuf and conn.state == STATE_READ:
+            conn.state = STATE_WRITE
+            poller.modify(conn.fd, select.POLLOUT)
 
 
 def connection_io(

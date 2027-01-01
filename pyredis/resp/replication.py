@@ -66,6 +66,16 @@ def _send_command(sock: socket.socket, *args) -> None:
     sock.sendall(data)
 
 
+def _build_command(*args: bytes) -> bytes:
+    """Build a command as a RESP array, with the first element being the command name (as a
+    bulk string) and the rest being the arguments (as bulk strings)."""
+    data = bytearray()
+    _encode_array(data, len(args))
+    for arg in args:
+        _encode_bulk(data, arg)
+    return bytes(data)
+
+
 def _read_line(sock) -> bytes:
     data = bytearray()
     while not data.endswith(b"\r\n"):
@@ -202,7 +212,8 @@ def replication_start_pending_fork() -> list[Client]:
 
 
 def replication_bgsave_done() -> tuple[list[Client], list[Client]]:
-
+    """Called when a BGSAVE finishes. Return two lists of replicas: those that can now be sent
+    the RDB file, and those that failed to open it."""
     replicas = [
         conn
         for conn in server_state.replicas
@@ -243,7 +254,21 @@ def replication_next_rdb_chunk(conn) -> bool:
         conn.repl_file = None
         conn.repl_state = REPL_ONLINE
         print("Synchronization with replica succeeded")
-        return False
+        conn.wbuf += conn.repl_pending
+        conn.repl_pending.clear()
+        return bool(conn.wbuf)
 
     conn.wbuf += chunk
     return True
+
+
+def replication_feed_replicas(argv: list[bytes]) -> None:
+    """Send a command to all replicas that are online and not waiting for a BGSAVE."""
+    data = _build_command(*argv)
+    for conn in server_state.replicas:
+        if conn.repl_state == REPL_ONLINE:
+            conn.wbuf += data
+        elif (
+            conn.repl_state == REPL_WAIT_BGSAVE_END or conn.repl_state == REPL_SEND_BULK
+        ):
+            conn.repl_pending += data

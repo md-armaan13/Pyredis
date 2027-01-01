@@ -188,13 +188,17 @@ def _replconf(c: Client) -> None:
     for i in range(1, len(c.argv), 2):
         word, value = c.argv[i], c.argv[i + 1]
         name = word.lower()
-        if name not in (b"capa", b"listening-port"):
+        if name not in (b"capa", b"listening-port", b"ack"):
             raise CommandError(unrecognized_replconf_option(word))
         if name == b"listening-port":
             value = int_arg(value)
 
         elif name == b"capa":
             pass
+        elif name == b"ack":
+            # A replica's progress report, sent once a second. Never answered: the replica
+            # reads whatever comes back on this connection as part of the stream
+            return
         else:
             raise CommandError(unrecognized_replconf_option(word))
     c.add_reply_simple(b"OK")
