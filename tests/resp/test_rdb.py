@@ -31,6 +31,7 @@ from pyredis.resp.rdb import (
     _write_string,
     crc64,
     rdb_dump,
+    load_rdb_file,
     rdb_load,
     rdb_parse,
     rdb_save,
@@ -337,7 +338,7 @@ class TestChecksum(unittest.TestCase):
 
 
 class TestLoad(unittest.TestCase):
-    """rdb_load puts the file's keys into the keyspace."""
+    """load_rdb_file puts the file's keys into the keyspace."""
 
     NOW_UNIX_MS = 1_800_000_000_000
     NOW_MONOTONIC_MS = 5_000_000
@@ -362,27 +363,27 @@ class TestLoad(unittest.TestCase):
         return os.fsencode(path)
 
     def test_missing_file_is_an_empty_database(self):
-        self.assertEqual(rdb_load(os.fsencode(os.path.join(self.dir, "nothing.rdb"))), 0)
+        self.assertEqual(load_rdb_file(os.fsencode(os.path.join(self.dir, "nothing.rdb"))), 0)
         self.assertEqual(db.g_map.size(), 0)
 
     def test_missing_directory_is_an_empty_database(self):
-        self.assertEqual(rdb_load(os.fsencode(os.path.join(self.dir, "no-dir", "dump.rdb"))), 0)
+        self.assertEqual(load_rdb_file(os.fsencode(os.path.join(self.dir, "no-dir", "dump.rdb"))), 0)
 
     def test_loads_redis_file(self):
-        self.assertEqual(rdb_load(os.fsencode(os.path.join(DATA, "redis-8.4-strings.rdb"))), len(STRINGS) + 1)
+        self.assertEqual(load_rdb_file(os.fsencode(os.path.join(DATA, "redis-8.4-strings.rdb"))), len(STRINGS) + 1)
         for key, value in STRINGS.items():
             self.assertEqual(db.db_get(key), value)
         self.assertEqual(db.db_get(b"later"), b"v")
 
     def test_keys_without_expiry_have_no_timer(self):
-        rdb_load(self.write(rdb(db0(pair(b"foo", b"bar")))))
+        load_rdb_file(self.write(rdb(db0(pair(b"foo", b"bar")))))
         self.assertIsNone(db.g_map._get_hnode(b"foo").heap_idx)
         self.assertEqual(db.g_heap, [])
 
     def test_future_expiry_becomes_a_ttl(self):
         # The file has a Unix time; the keyspace counts down on the monotonic clock
         expire = self.NOW_UNIX_MS + 1500
-        rdb_load(self.write(rdb(db0(b"\xfc" + struct.pack("<q", expire) + pair(b"k", b"v")))))
+        load_rdb_file(self.write(rdb(db0(b"\xfc" + struct.pack("<q", expire) + pair(b"k", b"v")))))
         node = db.g_map._get_hnode(b"k")
         self.assertEqual(db.g_heap[node.heap_idx].value, self.NOW_MONOTONIC_MS + 1500)
 
@@ -392,35 +393,35 @@ class TestLoad(unittest.TestCase):
             b"\xfd" + struct.pack("<i", self.NOW_UNIX_MS // 1000 - 60) + pair(b"gone2", b"v"),
             pair(b"kept", b"v"),
         ))
-        self.assertEqual(rdb_load(self.write(data)), 1)
+        self.assertEqual(load_rdb_file(self.write(data)), 1)
         self.assertEqual(db.g_map.keys(), [b"kept"])
         self.assertEqual(db.g_heap, [])
 
     def test_a_key_expiring_right_now_is_still_loaded(self):
         # Redis skips a key only if it expired before now ("expiretime < now")
-        rdb_load(self.write(rdb(db0(b"\xfc" + struct.pack("<q", self.NOW_UNIX_MS) + pair(b"k", b"v")))))
+        load_rdb_file(self.write(rdb(db0(b"\xfc" + struct.pack("<q", self.NOW_UNIX_MS) + pair(b"k", b"v")))))
         node = db.g_map._get_hnode(b"k")
         self.assertEqual(db.g_heap[node.heap_idx].value, self.NOW_MONOTONIC_MS)
 
     def test_only_database_0_is_loaded(self):
         data = rdb(db0(pair(b"a", b"1")), b"\xfe\x01\xfb\x01\x00" + pair(b"b", b"2"))
-        self.assertEqual(rdb_load(self.write(data)), 1)
+        self.assertEqual(load_rdb_file(self.write(data)), 1)
         self.assertEqual(db.g_map.keys(), [b"a"])
 
     def test_a_path_that_cant_be_read_is_an_error(self):
         with self.assertRaises(RDBError):
-            rdb_load(os.fsencode(self.dir))  # a directory
+            load_rdb_file(os.fsencode(self.dir))  # a directory
 
     def test_loading_doesnt_count_as_changes(self):
         # What was just loaded is what's on disk: nothing is unsaved (Redis shows 0 after loading)
         with mock.patch.object(server_state, "dirty", 0):
-            self.assertEqual(rdb_load(self.write(rdb(db0(pair(b"a", b"1"), pair(b"b", b"2"))))), 2)
+            self.assertEqual(load_rdb_file(self.write(rdb(db0(pair(b"a", b"1"), pair(b"b", b"2"))))), 2)
             self.assertEqual(server_state.dirty, 0)
 
     def test_a_corrupt_file_is_an_error_and_loads_nothing(self):
         data = rdb(db0(pair(b"a", b"1"), b"\x01" + string(b"list")))
         with self.assertRaises(RDBError):
-            rdb_load(self.write(data))
+            load_rdb_file(self.write(data))
         self.assertEqual(db.g_map.size(), 0)
 
 
@@ -438,6 +439,26 @@ def write_string(s: bytes) -> bytes:
     _write_string(out, s)
     return bytes(out)
 
+
+
+class TestLoadEntries(unittest.TestCase):
+    """rdb_load: entries already parsed (rdb_parse) into the keyspace. Split from parsing so a
+    replica can check its master's whole file before flushing anything (stage YG4)."""
+
+    def setUp(self):
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
+
+    def test_loads_the_keys_and_counts_them(self):
+        self.assertEqual(rdb_load(rdb_parse(rdb(db0(pair(b"a", b"1"), pair(b"b", b"2"))))), 2)
+        self.assertEqual((db.db_get(b"a"), db.db_get(b"b")), (b"1", b"2"))
+
+    def test_a_bad_file_fails_in_parsing_before_anything_is_loaded(self):
+        with self.assertRaises(RDBError):
+            rdb_parse(b"hello")
+        self.assertEqual(db.db_keys(), [])
 
 class TestCrc64(unittest.TestCase):
     def test_redis_test_value(self):
@@ -617,7 +638,7 @@ class TestDump(SaveTestCase):
             path = os.path.join(tmp, "dump.rdb")
             with open(path, "wb") as f:
                 f.write(data)
-            self.assertEqual(rdb_load(os.fsencode(path)), len(STRINGS) + 1)
+            self.assertEqual(load_rdb_file(os.fsencode(path)), len(STRINGS) + 1)
         for key, value in STRINGS.items():
             self.assertEqual(db.db_get(key), value)
         node = db.g_map._get_hnode(b"ttl")

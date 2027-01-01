@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from pyredis.resp import replication
+from pyredis.resp import db, replication
 from pyredis.resp.client import (
     REPL_ONLINE,
     REPL_SEND_BULK,
@@ -20,7 +20,7 @@ from pyredis.resp.client import (
     REPL_WAIT_BGSAVE_START,
     Client,
 )
-from pyredis.resp.rdb import RDBError
+from pyredis.resp.rdb import RDBError, rdb_dump
 from pyredis.resp.protocol import try_parse
 from pyredis.resp.state import server_state
 from tests.helpers import ROOT, free_port
@@ -534,13 +534,21 @@ class TestFeedReplicas(unittest.TestCase):
         replication.replication_feed_replicas([b"SET", b"foo", b"1"])
 
 
+EMPTY_RDB = bytes.fromhex(
+    "524544495330303131fa0972656469732d76657205372e322e30fa0a72656469732d62697473c040fa0563"
+    "74696d65c26d08bc65fa08757365642d6d656dc2b0c41000fa08616f662d62617365c000fff06e3bfec0ff5aa2"
+)  # 88 bytes: the empty file the CodeCrafters tester's master sends (internal/assets)
+RDB_FILE = b"$%d\r\n" % len(EMPTY_RDB) + EMPTY_RDB  # as it comes after +FULLRESYNC: no CRLF after it
+REPL_TIMEOUT_AT_IMPORT = replication.REPL_TIMEOUT_S
+
+
 class FakeMaster:
     """A listening socket standing in for the master. On a thread it accepts connections,
     reads one whole command at a time (parsed with the server's own request parser), records
     it, and answers with the next of `replies`; None hangs up. Then it keeps the link open."""
 
     REPLID = b"8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb"
-    HANDSHAKE = [b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + REPLID + b" 0\r\n"]
+    HANDSHAKE = [b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + REPLID + b" 0\r\n" + RDB_FILE]
 
     def __init__(self, replies: list[bytes | None]):
         self.replies = replies
@@ -591,7 +599,14 @@ class HandshakeTestCase(unittest.TestCase):
         self.enterContext(mock.patch.object(server_state, "master_port", None))
         self.enterContext(mock.patch.object(server_state, "master_replid", "f" * 40))
         self.enterContext(mock.patch.object(server_state, "master_repl_offset", 0))
-        self.enterContext(mock.patch("builtins.print"))
+        # A fake master that forgets a reply must fail the test in seconds, not hang for 60
+        self.enterContext(mock.patch.object(replication, "REPL_TIMEOUT_S", 3))
+        self.log = self.enterContext(mock.patch("builtins.print"))
+        # The replica flushes the keyspace and loads the master's file into it
+        db.g_map.clear()
+        db.g_heap.clear()
+        self.addCleanup(db.g_map.clear)
+        self.addCleanup(db.g_heap.clear)
 
     def master(self, *replies: bytes | None) -> FakeMaster:
         m = FakeMaster(list(replies) or FakeMaster.HANDSHAKE)
@@ -634,7 +649,7 @@ class TestHandshakePing(HandshakeTestCase):
         # Redis keeps running (and retries); raising here would stop the server
         for label, reply in [("hangs up", None), ("an error reply", b"-ERR not now\r\n")]:
             with self.subTest(label):
-                self.master(reply, b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n")
+                self.master(reply, b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n" + RDB_FILE)
                 self.assertIsNone(self.connect())
                 self.assertIsNone(server_state.master_sock)
 
@@ -644,7 +659,7 @@ class TestHandshakePing(HandshakeTestCase):
         self.assertIsNone(self.connect())
 
     def test_the_timeout_is_redis_repl_timeout(self):
-        self.assertEqual(replication.REPL_TIMEOUT_S, 60)
+        self.assertEqual(REPL_TIMEOUT_AT_IMPORT, 60)
 
     def test_a_failed_handshake_closes_its_socket(self):
         # Redis's cancelReplicationHandshake closes the link on every failure; once the replica
@@ -701,8 +716,8 @@ class TestHandshakeReplconf(HandshakeTestCase):
         self.assertNotIn(b"eof", m.received[2])
 
     def test_an_error_reply_to_replconf_is_not_fatal(self):
-        for replies in [(b"+PONG\r\n", b"-ERR unknown command\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n"),
-                        (b"+PONG\r\n", b"+OK\r\n", b"-ERR unknown command\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n")]:
+        for replies in [(b"+PONG\r\n", b"-ERR unknown command\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n" + RDB_FILE),
+                        (b"+PONG\r\n", b"+OK\r\n", b"-ERR unknown command\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n" + RDB_FILE)]:
             with self.subTest(replies=replies):
                 self.master(*replies)
                 self.assertIsInstance(self.connect(), socket.socket)
@@ -719,7 +734,7 @@ class TestHandshakeReplconf(HandshakeTestCase):
 
 class TestHandshakePsync(HandshakeTestCase):
     """Stage JU6: the last step, PSYNC ? -1 ("no history: send me everything"). The master
-    answers +FULLRESYNC <its replid> <its offset>; the RDB file follows the line, unread here."""
+    answers +FULLRESYNC <its replid> <its offset>; the RDB file follows the line."""
 
     PSYNC = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"
 
@@ -730,7 +745,7 @@ class TestHandshakePsync(HandshakeTestCase):
         self.assertEqual(m.received[3], self.PSYNC)
 
     def test_the_masters_id_and_offset_are_taken(self):
-        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 12\r\n")
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 12\r\n" + RDB_FILE)
         self.assertIsInstance(self.connect(), socket.socket)
         self.assertEqual((server_state.master_replid, server_state.master_repl_offset), (FakeMaster.REPLID.decode(), 12))
 
@@ -740,7 +755,7 @@ class TestHandshakePsync(HandshakeTestCase):
                       b"+FULLRESYNC " + FakeMaster.REPLID + b" 0 extra"]:
             with self.subTest(reply=reply):
                 server_state.master_replid, server_state.master_repl_offset = "f" * 40, 0
-                self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", reply + b"\r\n")
+                self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", reply + b"\r\n" + RDB_FILE)
                 self.assertIsInstance(self.connect(), socket.socket)
                 self.assertEqual(server_state.master_replid, "f" * 40)
 
@@ -749,12 +764,95 @@ class TestHandshakePsync(HandshakeTestCase):
         self.assertIsNone(self.connect())
         self.assertIsNone(server_state.master_sock)
 
-    def test_what_follows_the_line_is_left_unread(self):
-        # The RDB file comes straight after +FULLRESYNC, often in the same packet
-        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n$88\r\n")
+    def test_what_follows_the_file_is_left_unread(self):
+        # The file, then at once the stream, often in the same packet: reading the file must
+        # stop at exactly <len> bytes, leaving the first command for the event loop
+        ping = b"*1\r\n$4\r\nPING\r\n"
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n" + RDB_FILE + ping)
         sock = self.connect()
         sock.settimeout(2)
-        self.assertEqual(sock.recv(100), b"$88\r\n")
+        self.assertEqual(sock.recv(100), ping)
+
+
+class TestReadingTheMastersFile(HandshakeTestCase):
+    """Stage YG4, lesson 1: after +FULLRESYNC the replica reads $<len>\r\n and exactly <len>
+    bytes, empties its keyspace, and loads the file (Redis's readSyncBulkPayload). It takes the
+    master's ID only once the load has worked. Failures end the link; they never raise."""
+
+    def file_with(self, *pairs: tuple[bytes, bytes]) -> bytes:
+        db.g_map.clear()
+        for key, value in pairs:
+            db.db_set(key, value)
+        data = rdb_dump()
+        db.g_map.clear()
+        return b"$%d\r\n" % len(data) + data
+
+    def sync(self, after_fullresync: bytes):
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 7\r\n" + after_fullresync)
+        return self.connect()
+
+    def test_the_masters_keys_are_loaded(self):
+        self.assertIsNotNone(self.sync(self.file_with((b"fruit", b"apple"), (b"colour", b"red"))))
+        self.assertEqual((db.db_get(b"fruit"), db.db_get(b"colour")), (b"apple", b"red"))
+
+    def test_the_replicas_own_keys_are_replaced(self):
+        # Redis: "Flushing old data". What it loaded from its own dump.rdb isn't the master's
+        db.db_set(b"stale", b"from my own dump.rdb")
+        self.sync(self.file_with((b"fruit", b"apple")))
+        self.assertEqual((db.db_get(b"stale"), db.db_keys()), (None, [b"fruit"]))
+
+    def test_an_empty_file_from_the_tester(self):
+        self.assertIsNotNone(self.sync(RDB_FILE))
+        self.assertEqual(db.db_keys(), [])
+
+    def test_keepalive_newlines_before_the_header_are_skipped(self):
+        # A Redis master sends a bare \n every second while its snapshot is being made
+        self.assertIsNotNone(self.sync(b"\n\n\n" + self.file_with((b"k", b"v"))))
+        self.assertEqual(db.db_get(b"k"), b"v")
+
+    def test_the_masters_id_and_offset_are_taken_after_the_load(self):
+        self.sync(RDB_FILE)
+        self.assertEqual((server_state.master_replid, server_state.master_repl_offset), (FakeMaster.REPLID.decode(), 7))
+
+    def test_a_malformed_fullresync_still_reads_the_file(self):
+        # Redis logs "wrong +FULLRESYNC syntax" and carries on: the file follows regardless,
+        # and must be read, or the event loop would later take it for commands
+        ping = b"*1\r\n$4\r\nPING\r\n"
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC abc 0\r\n" + self.file_with((b"k", b"v")) + ping)
+        sock = self.connect()
+        self.assertIsNotNone(sock)
+        self.assertEqual(db.db_get(b"k"), b"v")
+        self.assertIs(server_state.master_sock, sock)
+        self.assertEqual(server_state.master_replid, "f" * 40, "a malformed line gives no ID to take")
+        sock.settimeout(2)
+        self.assertEqual(sock.recv(100), ping)
+
+    def test_a_header_that_is_not_a_length_ends_the_link(self):
+        for header in (b"+OK\r\n", b"$abc\r\n", b"$-1\r\n"):
+            with self.subTest(header=header):
+                self.assertIsNone(self.sync(header))
+
+    def test_a_master_that_hangs_up_mid_file_ends_the_link(self):
+        self.master(b"+PONG\r\n", b"+OK\r\n", b"+OK\r\n", b"+FULLRESYNC " + FakeMaster.REPLID + b" 0\r\n$88\r\nREDIS0011", None)
+        self.assertIsNone(self.connect())
+
+    def test_a_corrupt_file_ends_the_link_and_is_not_raised(self):
+        # Redis: "Failed trying to load the MASTER synchronization DB". Raising here, before the
+        # event loop starts, would stop the replica altogether
+        self.assertIsNone(self.sync(b"$5\r\nhello"))
+        self.assertIsNone(server_state.master_sock)
+
+    def test_a_corrupt_file_leaves_the_replicas_own_keys(self):
+        # The whole file is checked (rdb_parse) before the keyspace is flushed, as Redis
+        # rejects a file with a wrong signature before emptying anything
+        db.db_set(b"mine", b"still here")
+        self.sync(b"$5\r\nhello")
+        self.assertEqual(db.db_get(b"mine"), b"still here")
+
+    def test_a_failed_load_does_not_take_the_masters_id(self):
+        # It doesn't hold the master's history, so it mustn't claim it
+        self.sync(b"$5\r\nhello")
+        self.assertEqual(server_state.master_replid, "f" * 40)
 
 
 class TestCommandAndLine(unittest.TestCase):

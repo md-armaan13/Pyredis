@@ -103,7 +103,7 @@ class TestRunServerStoresConfig(unittest.TestCase):
     def config_when_the_loop_starts(self, **kwargs) -> dict:
         # What CONFIG GET would show for every setting at the moment the loop starts
         seen = {}
-        self.enterContext(mock.patch("pyredis.resp.server.rdb_load", return_value=0))
+        self.enterContext(mock.patch("pyredis.resp.server.load_rdb_file", return_value=0))
         with mock.patch("pyredis.resp.server.run_event_loop") as loop, mock.patch("builtins.print"):
             loop.side_effect = lambda server_socket: seen.update(shown_settings())
             run_server(port=free_port(), **kwargs)

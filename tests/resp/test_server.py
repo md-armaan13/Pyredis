@@ -11,6 +11,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -824,7 +825,11 @@ class TestReplicationStage5Ping(unittest.TestCase):
         # Stage JU6: PSYNC ? -1
         psync = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"
         self.assertEqual(recv_exact(conn, len(psync)), psync)
-        conn.sendall(b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n")
+        # Stage YG4: the file follows the line (the tester's empty RDB, 88 bytes)
+        empty_rdb = bytes.fromhex(
+            "524544495330303131fa0972656469732d76657205372e322e30fa0a72656469732d62697473c040fa0563"
+            "74696d65c26d08bc65fa08757365642d6d656dc2b0c41000fa08616f662d62617365c000fff06e3bfec0ff5aa2")
+        conn.sendall(b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n$88\r\n" + empty_rdb)
         # The handshake done, the event loop starts and clients are served
         wait_for_port(proc, port)
         s = socket.create_connection(("127.0.0.1", port), timeout=3)
@@ -1010,6 +1015,50 @@ class TestReplicationStage11Propagation(TestReplicationStage10RdbFile):
         s.settimeout(0.3)
         with self.assertRaises(socket.timeout):
             s.recv(10)
+
+
+class TestReplicationStage12ManyReplicas(unittest.TestCase):
+    """Replication, stage HD5: several replicas each do the handshake and get the file; then
+    every one of them receives SET foo 1, SET bar 2, SET baz 3, in order."""
+
+    setUp = TestReplicationStage10RdbFile.setUp
+    handshake = TestReplicationStage10RdbFile.handshake
+    EXPECTED = resp_cmd(b"SET", b"foo", b"1") + resp_cmd(b"SET", b"bar", b"2") + resp_cmd(b"SET", b"baz", b"3")
+
+    def set_three(self) -> None:
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(c.close)
+        for k, v in [(b"foo", b"1"), (b"bar", b"2"), (b"baz", b"3")]:
+            c.sendall(resp_cmd(b"SET", k, v))
+            self.assertEqual(recv_line(c), b"+OK\r\n")
+
+    def test_like_the_tester(self):
+        replicas = [self.handshake()[0] for _ in range(3)]
+        self.set_three()
+        for i, s in enumerate(replicas):
+            with self.subTest(replica=i):
+                self.assertEqual(recv_exact(s, len(self.EXPECTED)), self.EXPECTED)
+
+    def test_replicas_arriving_together_all_get_their_file_and_the_writes(self):
+        # Some arrive while the first one's fork is still running: they wait for the next fork
+        done, errors = {}, []
+
+        def replica(i):
+            try:
+                done[i] = self.handshake()[0]
+            except Exception as e:  # reported below: a thread's assertion wouldn't fail the test
+                errors.append(e)
+
+        threads = [threading.Thread(target=replica, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+        self.assertEqual((errors, sorted(done)), ([], [0, 1, 2]))
+        self.set_three()
+        for i, s in sorted(done.items()):
+            with self.subTest(replica=i):
+                self.assertEqual(recv_exact(s, len(self.EXPECTED)), self.EXPECTED)
 
 
 @unittest.skipUnless(shutil.which("redis-server") and shutil.which("redis-cli"), "needs redis-server and redis-cli")

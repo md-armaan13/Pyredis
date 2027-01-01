@@ -11,8 +11,16 @@ from pyredis.resp.client import (
     Client,
 )
 from pyredis.resp.config import config_int
-from pyredis.resp.protocol import _encode_array, _encode_bulk
-from pyredis.resp.rdb import RDBError, rdb_child_running, rdb_path, rdb_save_background
+from pyredis.resp.db import db_flush
+from pyredis.resp.protocol import _encode_array, _encode_bulk, _parse_int
+from pyredis.resp.rdb import (
+    RDBError,
+    rdb_child_running,
+    rdb_load,
+    rdb_parse,
+    rdb_path,
+    rdb_save_background,
+)
 from pyredis.resp.state import server_state
 
 REPL_TIMEOUT_S = 60
@@ -124,22 +132,21 @@ def replication_connect(listening_port: int) -> socket.socket | None:
 
         print("Partial resynchronization not possible (no cached master)")
         reply = _send_and_read(conn, b"PSYNC", b"?", b"-1")
+        replid, offset = server_state.master_replid, server_state.master_repl_offset
         print(f"Master replied to PSYNC: {reply.decode(errors='replace')}")
         if reply.startswith(b"+FULLRESYNC"):
             parts = reply.split(b" ")
-            offset = (
+            parsed_offset = (
                 config_int(parts[2].decode(errors="replace"))
                 if len(parts) == 3
                 else None
             )
             if len(parts) == 3 and len(parts[1]) == 40 and offset is not None:
-                server_state.master_replid, server_state.master_repl_offset = (
+                replid, offset = (
                     parts[1].decode(),
-                    offset,
+                    parsed_offset,
                 )
-                print(
-                    f"Full resync from master: {server_state.master_replid}:{server_state.master_repl_offset}"
-                )
+                print(f"Full resync from master: {replid}:{offset}")
             else:
                 print("Master replied with wrong +FULLRESYNC syntax.")
         else:
@@ -148,11 +155,24 @@ def replication_connect(listening_port: int) -> socket.socket | None:
             )
             conn.close()
             return None
+        rdb_data = _read_rdb_payload(conn)
+        entries = rdb_parse(rdb_data)
+        print("REPLICA sync: Flushing old data")
+        db_flush()
+        keys = rdb_load(entries)
+        print(f"Loaded {keys} keys from master")
         server_state.master_sock = conn
+        server_state.master_replid, server_state.master_repl_offset = replid, offset
+        print("Replication handshake with master completed successfully")
         return conn
 
     except OSError as e:
         print(f"Unable to connect to MASTER: {e}")
+        if conn is not None:
+            conn.close()
+        return None
+    except RDBError as e:
+        print(f"Failed trying to load the MASTER synchronization DB: {e}")
         if conn is not None:
             conn.close()
         return None
@@ -272,3 +292,29 @@ def replication_feed_replicas(argv: list[bytes]) -> None:
             conn.repl_state == REPL_WAIT_BGSAVE_END or conn.repl_state == REPL_SEND_BULK
         ):
             conn.repl_pending += data
+
+
+def _read_rdb_payload(conn) -> bytes:
+
+    header = _read_line(conn).lstrip(b"\n")
+    if header[0:1] != b"$":
+        raise ConnectionError("Bad protocol from MASTER, the first byte is not '$'")
+
+    length = _parse_int(header[1:])
+    if length is None or length < 0:
+        raise ConnectionError(
+            "Bad protocol from MASTER, the length is not a positive integer"
+        )
+    print(f"Reading {length} bytes of RDB payload from MASTER...")
+    remaining = length
+    rdb_data = bytearray()
+    while remaining > 0:
+        chunk = conn.recv(min(remaining, RDB_CHUNK_SIZE))
+        if not chunk:
+            raise ConnectionError(
+                "Master closed the connection while sending RDB payload"
+            )
+        rdb_data += chunk
+        remaining -= len(chunk)
+
+    return rdb_data

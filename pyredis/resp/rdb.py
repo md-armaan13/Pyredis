@@ -221,12 +221,12 @@ def rdb_parse(data: bytes) -> list[RdbEntry]:
 def _unix_time_ms() -> int:
     return time.time_ns() // 1_000_000
 
-
-def rdb_load(path: bytes) -> int:
+def load_rdb_file(path: bytes) -> int:
     """Load the file's keys into the keyspace; return how many were loaded.
 
     A missing file is an empty database, as in Redis. Keys outside database 0 are skipped
     (Pyredis has one database), and so are keys that have already expired, as Redis does.
+
     Raises RDBError for a file that exists but can't be read or isn't a valid RDB file.
     """
     try:
@@ -236,10 +236,20 @@ def rdb_load(path: bytes) -> int:
         return 0
     except OSError as e:
         raise RDBError(f"can't open {os.fsdecode(path)}: {e.strerror}") from e
+    rdb_data = rdb_parse(data)
+    return rdb_load(rdb_data)
+
+
+def rdb_load(rdb_data: list[RdbEntry]) -> int:
+    """Load the file's keys into the keyspace; return how many were loaded.
+
+    A missing file is an empty database, as in Redis. Keys outside database 0 are skipped
+    (Pyredis has one database), and so are keys that have already expired, as Redis does.
+    Raises RDBError for a file that exists but can't be read or isn't a valid RDB file.    """
 
     now = _unix_time_ms()
     loaded = 0
-    for entry in rdb_parse(data):
+    for entry in rdb_data:
         if entry.db != 0:
             continue
         if entry.expire_ms is None:
@@ -422,7 +432,9 @@ def rdb_save_background(path: bytes) -> int:
     if pid > 0:
         server_state.child_pid = pid
         directory = os.path.dirname(path) or b"."
-        server_state.child_tmp = os.path.join(directory, b"temp-%d.rdb" % server_state.child_pid)
+        server_state.child_tmp = os.path.join(
+            directory, b"temp-%d.rdb" % server_state.child_pid
+        )
         server_state.dirty_before_bgsave = server_state.dirty
 
         print(f"Background saving started by pid {pid}", flush=True)
@@ -469,7 +481,10 @@ def rdb_check_child() -> bool:
         except FileNotFoundError:
             pass
         except OSError as e:
-            print(f"Can't remove {os.fsdecode(server_state.child_tmp)}: {e.strerror}", flush=True)
+            print(
+                f"Can't remove {os.fsdecode(server_state.child_tmp)}: {e.strerror}",
+                flush=True,
+            )
 
     server_state.child_pid = server_state.child_tmp = None
     return True
@@ -533,7 +548,12 @@ def rdb_next_cron_ms() -> int | None:
     if server_state.child_pid is not None:
         return None
     due = min(
-        (_save_point_due(s) for s, c in server_state.save_params if server_state.dirty >= c), default=None
+        (
+            _save_point_due(s)
+            for s, c in server_state.save_params
+            if server_state.dirty >= c
+        ),
+        default=None,
     )
     if due is None:
         return None

@@ -109,3 +109,9 @@ def db_items() -> list[tuple[bytes, bytes, int | None]]:
 def db_keys() -> list[bytes]:
     """Every key that hasn't expired, as Redis's KEYS lists them."""
     return [key for key, _, _ in db_items()]
+
+
+def db_flush() -> None:
+    """Delete all keys and their TTLs."""
+    g_map.clear()
+    g_heap.clear()
