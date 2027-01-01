@@ -1,5 +1,6 @@
 """Unit tests for pyredis/resp/replication.py: replication state (CodeCrafters replication stages)."""
 
+import io
 import os
 import shutil
 import socket
@@ -287,18 +288,31 @@ class TestStartPendingFork(unittest.TestCase):
         replication.replication_start_pending_fork()
         self.fork.assert_not_called()
 
-    def test_a_failed_fork_leaves_them_waiting(self):
-        # For now; disk mode's lesson 4 decides what a failure does to them
+    def test_a_failed_fork_hands_them_back_to_be_closed(self):
+        # Disk mode, lesson 4. Redis: "BGSAVE failed, replication can't continue"; left
+        # waiting, they would retry the fork (and log the failure) on every pass
         self.fork.side_effect = RDBError("can't save in background: fork: Resource temporarily unavailable")
         r = self.replica()
-        replication.replication_start_pending_fork()
-        self.assertEqual(r.repl_state, REPL_WAIT_BGSAVE_START)
+        self.assertEqual(replication.replication_start_pending_fork(), [r])
+
+    def test_a_failed_fork_hands_back_only_the_replicas_it_was_for(self):
+        self.fork.side_effect = RDBError("can't save in background: fork: Resource temporarily unavailable")
+        online, sending = self.replica(REPL_ONLINE), self.replica(REPL_SEND_BULK)
+        waiting = self.replica()
+        handed_back = replication.replication_start_pending_fork()
+        self.assertEqual(handed_back, [waiting])
+        self.assertIsNot(handed_back, server_state.replicas, "a caller removing from it would skip items")
+
+    def test_a_successful_fork_hands_nobody_back(self):
+        self.replica()
+        self.assertEqual(replication.replication_start_pending_fork() or [], [])
 
 
 class TestBgsaveDone(unittest.TestCase):
-    """Disk mode, lesson 2: when the child has written the file, each replica waiting for it
-    gets the header $<size>\r\n in its wbuf and its own open copy of the file, and moves to
-    REPL_SEND_BULK (Redis's updateSlavesWaitingBgsave). The returned clients have output."""
+    """Disk mode, lessons 2 and 4: when the child has written the file, each replica waiting
+    for it gets the header $<size>\r\n in its wbuf and its own open copy of the file, and
+    moves to REPL_SEND_BULK (Redis's updateSlavesWaitingBgsave). Returns (ready, failed): the
+    ready ones have output to send; the failed ones are for the caller to close."""
 
     CONTENT = b"REDIS0012" + bytes(range(256)) * 2  # 521 bytes, any byte value
 
@@ -322,7 +336,7 @@ class TestBgsaveDone(unittest.TestCase):
 
     def test_a_waiting_replica_gets_the_header_and_the_open_file(self):
         r = self.replica()
-        self.assertEqual(replication.replication_bgsave_done(), [r])
+        self.assertEqual(replication.replication_bgsave_done(), ([r], []))
         self.assertEqual(r.wbuf, b"$%d\r\n" % len(self.CONTENT))
         self.assertEqual(r.repl_state, REPL_SEND_BULK)
         self.assertFalse(r.repl_file.closed, "lesson 3 reads from it")
@@ -351,25 +365,38 @@ class TestBgsaveDone(unittest.TestCase):
         os.replace(newer, self.path)
         self.assertEqual(r.repl_file.read(), self.CONTENT)
 
-    def test_a_failed_save_gives_nobody_a_file(self):
+    def test_a_failed_save_fails_every_waiting_replica(self):
+        # Redis: "SYNC failed. BGSAVE child returned an error", and the replica is closed (it
+        # reconnects and tries again); left waiting, it would never hear anything more
         server_state.lastbgsave_ok = False
         r = self.replica()
-        self.assertEqual(replication.replication_bgsave_done(), [])
-        self.assertEqual((r.repl_state, bytes(r.wbuf), r.repl_file), (REPL_WAIT_BGSAVE_END, b"", None))
+        self.assertEqual(replication.replication_bgsave_done(), ([], [r]))
+        self.assertEqual((bytes(r.wbuf), r.repl_file), (b"", None))
+
+    def test_a_failed_save_fails_only_the_replicas_waiting_for_it(self):
+        # A failed save (maybe an ordinary BGSAVE nobody was waiting for) mustn't disconnect
+        # replicas that are online, sending, or waiting for the next fork
+        server_state.lastbgsave_ok = False
+        online, sending, next_fork = self.replica(REPL_ONLINE), self.replica(REPL_SEND_BULK), self.replica(REPL_WAIT_BGSAVE_START)
+        waiting = self.replica()
+        ready, failed = replication.replication_bgsave_done()
+        self.assertEqual((ready, failed), ([], [waiting]))
+        self.assertIsNot(failed, server_state.replicas, "a caller removing from it would skip items")
 
     def test_replicas_in_other_states_are_left_alone(self):
         waiting_to_start, online = self.replica(REPL_WAIT_BGSAVE_START), self.replica(REPL_ONLINE)
-        self.assertEqual(replication.replication_bgsave_done(), [])
+        self.assertEqual(replication.replication_bgsave_done(), ([], []))
         for r in (waiting_to_start, online):
             self.assertEqual((bytes(r.wbuf), r.repl_file), (b"", None))
 
     def test_a_file_that_cannot_be_opened_is_logged_not_raised(self):
-        # This runs inside the event loop: an exception would stop the whole server
+        # This runs inside the event loop: an exception would stop the whole server. Redis:
+        # "SYNC failed. Can't open/stat DB after BGSAVE", and the replica is closed
         os.remove(self.path)
         r = self.replica()
-        replication.replication_bgsave_done()
-        self.assertEqual((r.repl_state, bytes(r.wbuf)), (REPL_WAIT_BGSAVE_END, b""))
-        self.assertTrue(self.log.called)
+        self.assertEqual(replication.replication_bgsave_done(), ([], [r]))
+        self.assertEqual(bytes(r.wbuf), b"")
+        self.assertTrue(self.log.called, "a failed open must be logged")
 
     def test_one_failure_does_not_strand_the_others(self):
         # Only the replicas that got their header are returned, so only they are armed
@@ -387,7 +414,57 @@ class TestBgsaveDone(unittest.TestCase):
             done = replication.replication_bgsave_done()
         self.assertEqual(fine.wbuf, b"$521\r\n")
         self.assertEqual(failing.wbuf, b"")
-        self.assertEqual(done, [fine])
+        self.assertFalse(fine.repl_file.closed, "the other replica's failure closed this one's file")
+        self.assertEqual(done, ([fine], [failing]))
+
+
+class TestNextRdbChunk(unittest.TestCase):
+    """Disk mode, lesson 3: each time a replica's wbuf has drained, the next 16 KB of its file
+    (Redis's PROTO_IOBUF_LEN, sendBulkToSlave); at the end, the file is closed and the replica
+    is online. Nothing follows the file."""
+
+    def setUp(self):
+        fresh_server_state(self)
+        self.log = self.enterContext(mock.patch("builtins.print"))
+
+    def replica(self, content: bytes) -> Client:
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        c = Client(sock)
+        c.repl_state = REPL_SEND_BULK
+        c.repl_file = io.BytesIO(content)
+        server_state.replicas.append(c)
+        return c
+
+    def test_the_chunk_is_redis_proto_iobuf_len(self):
+        self.assertEqual(replication.RDB_CHUNK_SIZE, 16 * 1024)
+
+    def test_pieces_of_at_most_16_kb_in_order_then_online(self):
+        content = os.urandom(40_000)  # 16384 + 16384 + 7232
+        r = self.replica(content)
+        file = r.repl_file
+        sent = []
+        while replication.replication_next_rdb_chunk(r):
+            sent.append(bytes(r.wbuf))
+            r.wbuf.clear()
+        self.assertEqual([len(p) for p in sent], [16384, 16384, 7232])
+        self.assertEqual(b"".join(sent), content)
+        self.assertEqual((r.repl_state, r.repl_file, file.closed), (REPL_ONLINE, None, True))
+        self.log.assert_any_call("Synchronization with replica succeeded")
+
+    def test_nothing_is_added_after_the_file(self):
+        r = self.replica(b"REDIS0012")
+        replication.replication_next_rdb_chunk(r)
+        r.wbuf.clear()
+        self.assertFalse(replication.replication_next_rdb_chunk(r))
+        self.assertEqual(r.wbuf, b"")
+
+    def test_an_ordinary_client_is_left_alone(self):
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        c = Client(sock)
+        self.assertFalse(replication.replication_next_rdb_chunk(c))
+        self.assertEqual((bytes(c.wbuf), c.repl_state), (b"", None))
 
 
 class FakeMaster:

@@ -1,5 +1,6 @@
 """Tests for pyredis/resp/networking.py: the poll timeout, timers (active expiry, no idle timeout), keepalive."""
 
+import io
 import os
 import select
 import socket
@@ -12,7 +13,15 @@ import unittest
 from unittest import mock
 
 from pyredis.resp import db, networking, rdb
-from pyredis.resp.client import STATE_WRITE, Client
+from pyredis.resp.client import (
+    REPL_ONLINE,
+    REPL_SEND_BULK,
+    REPL_WAIT_BGSAVE_END,
+    REPL_WAIT_BGSAVE_START,
+    STATE_READ,
+    STATE_WRITE,
+    Client,
+)
 from pyredis.resp.commands.table import COMMANDS
 from pyredis.resp.networking import (
     CHILD_CHECK_INTERVAL_MS,
@@ -174,8 +183,8 @@ class TestProcessTimers(FakeClockTestCase):
         # A save that just finished must be noticed before deciding whether to start another;
         # replicas waiting for a file come before the save points, which would take the slot
         calls = []
-        with mock.patch("pyredis.resp.networking.rdb_check_child", side_effect=lambda: calls.append("check")), \
-             mock.patch("pyredis.resp.networking.replication_start_pending_fork", side_effect=lambda: calls.append("replicas")), \
+        with mock.patch("pyredis.resp.networking.rdb_check_child", side_effect=lambda: calls.append("check") or False), \
+             mock.patch("pyredis.resp.networking.replication_start_pending_fork", side_effect=lambda: calls.append("replicas") or []), \
              mock.patch("pyredis.resp.networking.rdb_cron", side_effect=lambda: calls.append("cron")):
             process_timers(select.poll(), {})
         self.assertEqual(calls, ["check", "replicas", "cron"])
@@ -191,10 +200,62 @@ class TestProcessTimers(FakeClockTestCase):
         poller = select.poll()
         poller.register(replica.fd, select.POLLIN)
         with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=True), \
-             mock.patch("pyredis.resp.networking.replication_bgsave_done", return_value=[replica]):
+             mock.patch("pyredis.resp.networking.replication_bgsave_done", return_value=([replica], [])):
             process_timers(poller, {replica.fd: replica})
         self.assertEqual(replica.state, STATE_WRITE)
         self.assertIn((replica.fd, select.POLLOUT), poller.poll(100))
+
+    def test_replicas_that_failed_are_closed_by_the_timer(self):
+        # Idle replicas get no poll event, so STATE_DELETE alone would never be acted on
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        failed = Client(server)
+        failed.repl_state = REPL_WAIT_BGSAVE_END
+        server_state.replicas.append(failed)
+        poller = select.poll()
+        poller.register(failed.fd, select.POLLIN)
+        connections = {failed.fd: failed}
+        with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=True), \
+             mock.patch("pyredis.resp.networking.replication_bgsave_done", return_value=([], [failed])), \
+             mock.patch("builtins.print"):
+            process_timers(poller, connections)
+        self.assertEqual((connections, server_state.replicas), ({}, []))
+        client.settimeout(1)
+        self.assertEqual(client.recv(10), b"", "the replica's connection should be closed")
+
+    def test_a_failed_save_closes_only_the_replica_waiting_for_it(self):
+        # End to end through the timer: online replicas stay connected
+        server_state.lastbgsave_ok = False
+        poller, connections, peers = select.poll(), {}, []
+        for state in (REPL_ONLINE, REPL_ONLINE, REPL_WAIT_BGSAVE_END):
+            client, server = tcp_pair()
+            self.addCleanup(client.close)
+            self.addCleanup(server.close)
+            c = Client(server)
+            c.repl_state = state
+            server_state.replicas.append(c)
+            connections[c.fd] = c
+            poller.register(c.fd, select.POLLIN)
+            peers.append(c)
+        with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=True), mock.patch("builtins.print"):
+            process_timers(poller, connections)
+        self.assertEqual(server_state.replicas, peers[:2])
+        self.assertEqual(set(connections), {peers[0].fd, peers[1].fd})
+
+    def test_replicas_a_failed_fork_hands_back_are_closed_by_the_timer(self):
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        waiting = Client(server)
+        waiting.repl_state = REPL_WAIT_BGSAVE_START
+        server_state.replicas.append(waiting)
+        poller = select.poll()
+        poller.register(waiting.fd, select.POLLIN)
+        connections = {waiting.fd: waiting}
+        with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=False), \
+             mock.patch("pyredis.resp.networking.replication_start_pending_fork", return_value=[waiting]), \
+             mock.patch("builtins.print"):
+            process_timers(poller, connections)
+        self.assertEqual((connections, server_state.replicas), ({}, []))
 
     def test_no_finished_save_means_no_replica_is_touched(self):
         with mock.patch("pyredis.resp.networking.rdb_check_child", return_value=False), \
@@ -213,6 +274,92 @@ class TestProcessTimers(FakeClockTestCase):
         process_timers(select.poll(), connections)
         self.assertEqual(connections, {conn.fd: conn})
         self.assertNotEqual(server.fileno(), -1, "the idle connection's socket was closed")
+
+
+class TestSendingTheRdbFile(unittest.TestCase):
+    """Disk mode, lesson 3, in flush_buffer: once a replica's wbuf has drained, the next piece
+    of its file goes in and it stays writable, one piece per writable event, so other clients
+    are served in between. The bytes on the wire: the header, then exactly the file."""
+
+    def setUp(self):
+        fresh_server_state(self)
+        self.enterContext(mock.patch("builtins.print"))
+        self.client, server = tcp_pair()
+        self.addCleanup(self.client.close)
+        self.addCleanup(server.close)
+        server.setblocking(False)
+        self.replica = Client(server)
+        self.replica.state = STATE_WRITE
+        self.replica.repl_state = REPL_SEND_BULK
+        self.content = os.urandom(50_000)
+        self.replica.repl_file = io.BytesIO(self.content)
+        self.replica.wbuf += b"$%d\r\n" % len(self.content)
+        server_state.replicas.append(self.replica)
+
+    def received(self, n: int) -> bytes:
+        self.client.settimeout(2)
+        out = b""
+        while len(out) < n:
+            out += self.client.recv(n - len(out))
+        return out
+
+    def test_the_header_then_exactly_the_file_then_online(self):
+        calls = 0
+        while self.replica.state == STATE_WRITE:
+            networking.flush_buffer(self.replica)
+            calls += 1
+            self.assertLessEqual(len(self.replica.wbuf), 16 * 1024, "more than one piece in memory")
+        header = b"$50000\r\n"
+        self.assertEqual(self.received(len(header) + len(self.content)), header + self.content)
+        self.assertEqual((self.replica.state, self.replica.repl_state), (STATE_READ, REPL_ONLINE))
+        self.assertGreaterEqual(calls, 4, "one piece per writable event: the header, then 16 KB each")
+        self.client.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            self.client.recv(10)  # no \r\n after the file
+
+    def test_already_sent_bytes_are_never_sent_again(self):
+        networking.flush_buffer(self.replica)  # the header goes, the first piece comes in
+        self.assertEqual(self.replica.wbuf_sent, 0)
+        self.assertEqual(bytes(self.replica.wbuf), self.content[:16 * 1024])
+
+    def test_an_ordinary_client_goes_back_to_reading(self):
+        c = Client(self.replica.con_socket)
+        c.state = STATE_WRITE
+        c.wbuf += b"+PONG\r\n"
+        networking.flush_buffer(c)
+        self.assertEqual((c.state, bytes(c.wbuf)), (STATE_READ, b""))
+
+
+class TestCloseConn(unittest.TestCase):
+    """Disk mode, lesson 4: closing a replica's connection removes it from
+    server_state.replicas and closes its file (Redis's freeClient)."""
+
+    def setUp(self):
+        fresh_server_state(self)
+        self.enterContext(mock.patch("builtins.print"))
+
+    def test_a_replica_is_forgotten_and_its_file_closed(self):
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        r = Client(server)
+        r.repl_state, r.repl_file = REPL_SEND_BULK, io.BytesIO(b"REDIS0012")
+        file = r.repl_file
+        server_state.replicas.append(r)
+        poller = select.poll()
+        poller.register(r.fd, select.POLLIN)
+        connections = {r.fd: r}
+        networking.close_conn(r, poller, connections)
+        self.assertEqual((server_state.replicas, connections, file.closed), ([], {}, True))
+
+    def test_an_ordinary_client_closes_as_before(self):
+        client, server = tcp_pair()
+        self.addCleanup(client.close)
+        c = Client(server)
+        poller = select.poll()
+        poller.register(c.fd, select.POLLIN)
+        connections = {c.fd: c}
+        networking.close_conn(c, poller, connections)
+        self.assertEqual(connections, {})
 
 
 class TestEachRequestKnowsItsClient(unittest.TestCase):

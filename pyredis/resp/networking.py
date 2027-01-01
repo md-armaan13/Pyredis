@@ -13,8 +13,10 @@ from pyredis.resp.rdb import (
 )
 from pyredis.resp.replication import (
     replication_bgsave_done,
+    replication_next_rdb_chunk,
     replication_start_pending_fork,
 )
+from pyredis.resp.state import server_state
 from pyredis.utils import now_ms
 
 MAX_WBUF = 64 * 1024  # 64 KiB
@@ -46,6 +48,13 @@ def next_timeout_ms() -> int:
 def close_conn(
     conn: Client, poller: select.poll, connections: dict[int, Client]
 ) -> None:
+    if conn in server_state.replicas:
+        server_state.replicas.remove(conn)
+        print("Connection closed: replica disconnected")
+        if conn.repl_file is not None:
+            conn.repl_file.close()
+            conn.repl_file = None
+
     poller.unregister(conn.fd)
     conn.con_socket.close()
     del connections[conn.fd]
@@ -134,9 +143,11 @@ def flush_buffer(conn: Client):
         conn.wbuf_sent += sent
 
     # Everything sent (or wbuf was empty): go back to reading
-    conn.state = STATE_READ
     conn.wbuf_sent = 0
     conn.wbuf.clear()
+    if replication_next_rdb_chunk(conn):
+        return
+    conn.state = STATE_READ
 
 
 def process_read_buffer(conn: Client):
@@ -195,10 +206,17 @@ def process_timers(poller: select.poll, connections: dict[int, Client]) -> None:
     now = now_ms()
     process_key_deletion(now)
     if rdb_check_child():
-        for conn in replication_bgsave_done():
-            conn.state = STATE_WRITE
-            poller.modify(conn.fd, select.POLLOUT)
-    replication_start_pending_fork()
+        replicas = replication_bgsave_done()
+        if replicas:
+            succ, failed = replicas
+            for conn in succ:
+                conn.state = STATE_WRITE
+                poller.modify(conn.fd, select.POLLOUT)
+            for conn in failed:
+                close_conn(conn, poller, connections)
+
+    for conn in replication_start_pending_fork():
+        close_conn(conn, poller, connections)
     rdb_cron()  # after the check: a save that just finished frees the way for the next
 
 

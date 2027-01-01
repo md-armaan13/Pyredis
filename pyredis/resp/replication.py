@@ -3,13 +3,20 @@ master's answers. The state it works on is in server_state (state.py)."""
 
 import socket
 import os
-from pyredis.resp.client import REPL_SEND_BULK, REPL_WAIT_BGSAVE_END, REPL_WAIT_BGSAVE_START, Client
+from pyredis.resp.client import (
+    REPL_ONLINE,
+    REPL_SEND_BULK,
+    REPL_WAIT_BGSAVE_END,
+    REPL_WAIT_BGSAVE_START,
+    Client,
+)
 from pyredis.resp.config import config_int
 from pyredis.resp.protocol import _encode_array, _encode_bulk
 from pyredis.resp.rdb import RDBError, rdb_child_running, rdb_path, rdb_save_background
 from pyredis.resp.state import server_state
 
 REPL_TIMEOUT_S = 60
+RDB_CHUNK_SIZE = 16 * 1024
 
 
 def replication_info() -> bytes:
@@ -165,11 +172,11 @@ def replication_try_partial(replid: bytes, offset: int) -> bool:
     return False
 
 
-def replication_start_pending_fork() -> None:
-    """Start a fork that will be used to save the RDB file for a partial resync."""
+def replication_start_pending_fork() -> list[Client]:
+    """Start a BGSAVE for SYNC with replicas, if needed."""
 
     if rdb_child_running():
-        return
+        return []
 
     replicas = [
         conn
@@ -178,7 +185,7 @@ def replication_start_pending_fork() -> None:
     ]
 
     if len(replicas) == 0:
-        return
+        return []
 
     print("Starting BGSAVE for SYNC with target: disk")
 
@@ -186,15 +193,15 @@ def replication_start_pending_fork() -> None:
         rdb_save_background(rdb_path())
     except RDBError as e:
         print(f"BGSAVE failed: {e}")
-        return
+        return replicas
 
     for conn in replicas:
         conn.repl_state = REPL_WAIT_BGSAVE_END
 
-def replication_bgsave_done() -> list[Client]:
+    return []
 
-    if not server_state.lastbgsave_ok:
-        return []
+
+def replication_bgsave_done() -> tuple[list[Client], list[Client]]:
 
     replicas = [
         conn
@@ -202,15 +209,41 @@ def replication_bgsave_done() -> list[Client]:
         if conn.repl_state == REPL_WAIT_BGSAVE_END
     ]
 
+    if not server_state.lastbgsave_ok:
+        return [], replicas
+
+    successful = []
+    failed = []
     for conn in replicas:
+        f = None
         try:
             f = open(rdb_path(), "rb")
             file_size = os.fstat(f.fileno()).st_size
             conn.wbuf += b"$%d\r\n" % file_size
             conn.repl_file = f
             conn.repl_state = REPL_SEND_BULK
+            successful.append(conn)
         except OSError as e:
-            f.close()
+            failed.append(conn)
+            if f is not None:
+                f.close()
             print(f"Unable to open RDB file: {e}")
 
-    return replicas
+    return successful, failed
+
+
+def replication_next_rdb_chunk(conn) -> bool:
+    """Read a chunk of RDB data from the replica's file and send it to the replica."""
+    if conn.repl_file is None:
+        return False
+
+    chunk = conn.repl_file.read(RDB_CHUNK_SIZE)
+    if len(chunk) == 0:
+        conn.repl_file.close()
+        conn.repl_file = None
+        conn.repl_state = REPL_ONLINE
+        print("Synchronization with replica succeeded")
+        return False
+
+    conn.wbuf += chunk
+    return True
